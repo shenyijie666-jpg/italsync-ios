@@ -1,13 +1,18 @@
 import Foundation
 
-/// Native iOS URLSessionWebSocketTask client for Deepgram Nova-3
-/// Uses URLSessionWebSocketDelegate.didOpenWithProtocol so onConnected ONLY fires
-/// when the handshake truly succeeds (never interrupting local WhisperKit on failed reconnects!)
+/// Thread-safe, batched native iOS WebSocket client for Deepgram Nova-3:
+/// - Serializes all state & sends on a single DispatchQueue (zero data races)
+/// - Batches 16kHz PCM16 into ~200ms frames (6400 bytes, ~5 frames/sec) so URLSessionWebSocketTask
+///   NEVER overflows or drops after 1-2 sentences!
+/// - Only signals onConnected inside didOpenWithProtocol when handshake truly succeeds.
 final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
+    private let queue = DispatchQueue(label: "italsync.deepgram.serial")
     private var task: URLSessionWebSocketTask?
     private var session: URLSession?
-    private var keepAliveTimer: Timer?
+    private var keepAliveSource: DispatchSourceTimer?
     private var isConnected = false
+    private var isSending = false
+    private var pendingAudio = Data()
     private var accumulatedFinal = ""
 
     var onConnected: (() -> Void)?
@@ -16,108 +21,153 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
     var onDisconnected: ((String?) -> Void)?
 
     func connect(apiKey: String, direction: DirectionMode, keyterms: [String]) {
-        disconnect(notify: false)
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.teardownLocked(notify: false, reason: nil)
 
-        let lang = direction == .zhToIt ? "zh" : "it"
-        let model = direction == .zhToIt ? "nova-2" : "nova-3"
+            let lang = direction == .zhToIt ? "zh" : "it"
+            let model = direction == .zhToIt ? "nova-2" : "nova-3"
 
-        var comps = URLComponents(string: "wss://api.deepgram.com/v1/listen")!
-        comps.queryItems = [
-            URLQueryItem(name: "model", value: model),
-            URLQueryItem(name: "language", value: lang),
-            URLQueryItem(name: "encoding", value: "linear16"),
-            URLQueryItem(name: "sample_rate", value: "16000"),
-            URLQueryItem(name: "channels", value: "1"),
-            URLQueryItem(name: "interim_results", value: "true"),
-            URLQueryItem(name: "punctuate", value: "true"),
-            URLQueryItem(name: "smart_format", value: "true"),
-            URLQueryItem(name: "endpointing", value: "350"),
-            URLQueryItem(name: "utterance_end_ms", value: "950")
-        ]
+            var comps = URLComponents(string: "wss://api.deepgram.com/v1/listen")!
+            comps.queryItems = [
+                URLQueryItem(name: "model", value: model),
+                URLQueryItem(name: "language", value: lang),
+                URLQueryItem(name: "encoding", value: "linear16"),
+                URLQueryItem(name: "sample_rate", value: "16000"),
+                URLQueryItem(name: "channels", value: "1"),
+                URLQueryItem(name: "interim_results", value: "true"),
+                URLQueryItem(name: "punctuate", value: "true"),
+                URLQueryItem(name: "smart_format", value: "true"),
+                URLQueryItem(name: "endpointing", value: "350"),
+                URLQueryItem(name: "utterance_end_ms", value: "950")
+            ]
 
-        guard let url = comps.url else {
-            onDisconnected?("无效的 Deepgram 地址")
-            return
+            guard let url = comps.url else {
+                DispatchQueue.main.async { self.onDisconnected?("无效的 Deepgram 地址") }
+                return
+            }
+
+            var req = URLRequest(url: url)
+            req.setValue(
+                "Token \(apiKey.trimmingCharacters(in: .whitespacesAndNewlines))",
+                forHTTPHeaderField: "Authorization"
+            )
+            req.timeoutInterval = 10
+
+            let cfg = URLSessionConfiguration.default
+            cfg.waitsForConnectivity = false
+            let opQueue = OperationQueue()
+            opQueue.underlyingQueue = self.queue
+            opQueue.maxConcurrentOperationCount = 1
+
+            let sess = URLSession(configuration: cfg, delegate: self, delegateQueue: opQueue)
+            self.session = sess
+
+            let wsTask = sess.webSocketTask(with: req)
+            self.task = wsTask
+            wsTask.resume()
         }
-
-        var req = URLRequest(url: url)
-        req.setValue("Token \(apiKey.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
-        req.timeoutInterval = 8
-
-        let cfg = URLSessionConfiguration.default
-        cfg.waitsForConnectivity = false
-        let sess = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
-        self.session = sess
-
-        let wsTask = sess.webSocketTask(with: req)
-        self.task = wsTask
-        wsTask.resume()
     }
 
-    // Called ONLY when Deepgram truly accepts the WebSocket connection!
     func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
         guard webSocketTask === self.task else { return }
         self.isConnected = true
+        self.pendingAudio.removeAll(keepingCapacity: true)
+        self.isSending = false
+        self.startKeepAliveLocked()
+        self.receiveLoopLocked(wsTask: webSocketTask)
         DispatchQueue.main.async {
             self.onConnected?()
-            self.keepAliveTimer?.invalidate()
-            self.keepAliveTimer = Timer.scheduledTimer(withTimeInterval: 8.0, repeats: true) { [weak self] _ in
-                self?.sendKeepAlive()
-            }
         }
-        self.receiveLoop()
     }
 
     func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
         guard webSocketTask === self.task else { return }
-        disconnect(notify: true, reason: "连接已关闭 (\(closeCode.rawValue))")
+        self.teardownLocked(notify: true, reason: "连接已关闭 (\(closeCode.rawValue))")
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard task === self.task else { return }
         if let error {
-            disconnect(notify: true, reason: error.localizedDescription)
+            self.teardownLocked(notify: true, reason: error.localizedDescription)
         }
     }
 
+    /// Batches incoming PCM16 audio into ~200ms (6400-byte) chunks and sends strictly sequentially.
     func sendPCM16(_ data: Data) {
-        guard isConnected, let task else { return }
-        task.send(.data(data)) { [weak self] error in
-            if let error {
-                self?.disconnect(notify: true, reason: error.localizedDescription)
+        queue.async { [weak self] in
+            guard let self, self.isConnected, self.task != nil else { return }
+            self.pendingAudio.append(data)
+            // Cap buffer to 2 seconds (64KB) to prevent unbounded memory growth
+            if self.pendingAudio.count > 64_000 {
+                self.pendingAudio.removeFirst(self.pendingAudio.count - 64_000)
             }
+            self.drainSendQueueLocked()
         }
     }
 
-    private func sendKeepAlive() {
-        guard isConnected, let task else { return }
-        task.send(.string("{\"type\":\"KeepAlive\"}")) { _ in }
-    }
+    private func drainSendQueueLocked() {
+        guard isConnected, !isSending, let wsTask = task else { return }
+        // Wait until we have at least 6400 bytes (~200ms at 16kHz 16-bit mono)
+        guard pendingAudio.count >= 6400 else { return }
 
-    private func receiveLoop() {
-        task?.receive { [weak self] result in
+        let chunk = pendingAudio
+        pendingAudio.removeAll(keepingCapacity: true)
+        isSending = true
+
+        wsTask.send(.data(chunk)) { [weak self] error in
             guard let self else { return }
-            switch result {
-            case .success(let message):
-                if case .string(let text) = message {
-                    self.handleJSON(text)
+            self.queue.async {
+                guard wsTask === self.task else { return }
+                self.isSending = false
+                if let error {
+                    self.teardownLocked(notify: true, reason: error.localizedDescription)
+                } else {
+                    self.drainSendQueueLocked()
                 }
-                if self.isConnected {
-                    self.receiveLoop()
-                }
-            case .failure(let error):
-                self.disconnect(notify: true, reason: error.localizedDescription)
             }
         }
     }
 
-    private func handleJSON(_ text: String) {
+    private func startKeepAliveLocked() {
+        keepAliveSource?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 8, repeating: 8)
+        timer.setEventHandler { [weak self] in
+            guard let self, self.isConnected, let wsTask = self.task else { return }
+            wsTask.send(.string("{\"type\":\"KeepAlive\"}")) { _ in }
+        }
+        timer.resume()
+        keepAliveSource = timer
+    }
+
+    private func receiveLoopLocked(wsTask: URLSessionWebSocketTask) {
+        wsTask.receive { [weak self] result in
+            guard let self else { return }
+            self.queue.async {
+                guard wsTask === self.task, self.isConnected else { return }
+                switch result {
+                case .success(let message):
+                    if case .string(let text) = message {
+                        self.handleJSONLocked(text)
+                    }
+                    if self.isConnected && wsTask === self.task {
+                        self.receiveLoopLocked(wsTask: wsTask)
+                    }
+                case .failure(let error):
+                    self.teardownLocked(notify: true, reason: error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func handleJSONLocked(_ text: String) {
         guard let data = text.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = obj["type"] as? String else { return }
 
         if type == "UtteranceEnd" {
-            flushAccumulated()
+            flushAccumulatedLocked()
             return
         }
 
@@ -133,7 +183,7 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
         if isFinal {
             accumulatedFinal = accumulatedFinal.isEmpty ? transcript : "\(accumulatedFinal) \(transcript)"
             if speechFinal || accumulatedFinal.count >= 85 {
-                flushAccumulated()
+                flushAccumulatedLocked()
             } else {
                 let preview = accumulatedFinal
                 DispatchQueue.main.async { self.onInterim?(preview) }
@@ -144,7 +194,7 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
-    private func flushAccumulated() {
+    private func flushAccumulatedLocked() {
         let trimmed = accumulatedFinal.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         accumulatedFinal = ""
@@ -152,18 +202,26 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
     }
 
     func disconnect(notify: Bool = false, reason: String? = nil) {
+        queue.async { [weak self] in
+            self?.teardownLocked(notify: notify, reason: reason)
+        }
+    }
+
+    private func teardownLocked(notify: Bool, reason: String?) {
         let wasConnected = isConnected
         isConnected = false
-        DispatchQueue.main.async {
-            self.keepAliveTimer?.invalidate()
-            self.keepAliveTimer = nil
-        }
-        flushAccumulated()
+        isSending = false
+        pendingAudio.removeAll(keepingCapacity: false)
+        keepAliveSource?.cancel()
+        keepAliveSource = nil
+        flushAccumulatedLocked()
+
         let oldTask = task
         task = nil
         oldTask?.cancel(with: .normalClosure, reason: nil)
         session?.invalidateAndCancel()
         session = nil
+
         if notify || wasConnected {
             DispatchQueue.main.async {
                 self.onDisconnected?(reason)

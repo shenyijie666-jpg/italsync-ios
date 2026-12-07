@@ -45,6 +45,7 @@ final class LectureViewModel: ObservableObject {
     private var pendingInterimText: String? = nil
     private var pendingFinalJobs: [(UUID, String)] = []
     private var wakeContinuation: AsyncStream<Void>.Continuation?
+    private var isTranslationLoopActive = false
     private var lastInterimPushAt = Date.distantPast
 
     private let sessionsKey = "italsync_native_sessions_v1"
@@ -143,6 +144,8 @@ final class LectureViewModel: ObservableObject {
         let (stream, continuation) = AsyncStream<Void>.makeStream()
         self.wakeContinuation?.finish()
         self.wakeContinuation = continuation
+        self.isTranslationLoopActive = true
+        defer { self.isTranslationLoopActive = false }
 
         do {
             try await session.prepareTranslation()
@@ -291,7 +294,18 @@ final class LectureViewModel: ObservableObject {
             self.sessions[self.activeSessionIndex].segments.append(seg)
             self.saveAll()
             self.pendingFinalJobs.append((seg.id, finalText))
-            self.wakeContinuation?.yield(())
+            if self.isTranslationLoopActive {
+                self.wakeContinuation?.yield(())
+            } else {
+                // Emergency fallback if Apple TranslationSession loop isn't active yet
+                let dir = self.activeSession.direction
+                Task {
+                    if let fallback = await Self.fallbackFastTranslate(text: finalText, direction: dir) {
+                        self.updateSegment(seg.id) { $0.translation = fallback }
+                    }
+                    self.refreshTranslationConfig()
+                }
+            }
         }
     }
 
@@ -508,9 +522,13 @@ final class LectureViewModel: ObservableObject {
     }
 
     private func updateSegment(_ id: UUID, mutate: (inout TranscriptSegment) -> Void) {
-        guard let sIdx = sessions[activeSessionIndex].segments.firstIndex(where: { $0.id == id }) else { return }
-        mutate(&sessions[activeSessionIndex].segments[sIdx])
-        saveAll()
+        for sessIdx in sessions.indices {
+            if let segIdx = sessions[sessIdx].segments.firstIndex(where: { $0.id == id }) {
+                mutate(&sessions[sessIdx].segments[segIdx])
+                saveAll()
+                return
+            }
+        }
     }
 
     func saveAll() {

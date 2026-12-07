@@ -9,7 +9,7 @@ import Network
 ///     1. Cloud Deepgram Nova-3 (when online + key configured)
 ///     2. Local Independent WhisperKit CoreML (when offline or network fluctuates)
 ///     3. Local Apple On-Device Speech (fallback if WhisperKit not yet downloaded)
-final class HybridSpeechCoordinator {
+final class HybridSpeechCoordinator: NSObject {
     private let audioEngine = AVAudioEngine()
     private let deepgram = DeepgramNativeClient()
     private let appleFallback = NativeSpeechEngine()
@@ -44,7 +44,8 @@ final class HybridSpeechCoordinator {
     var onBackendChange: ((ActiveEngineBadge) -> Void)?
     var onError: ((String) -> Void)?
 
-    init() {
+    override init() {
+        super.init()
         pathMonitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
             let online = (path.status == .satisfied)
@@ -58,10 +59,32 @@ final class HybridSpeechCoordinator {
         }
         pathMonitor.start(queue: monitorQueue)
         wireCallbacks()
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAudioInterruption(_:)),
+            name: AVAudioSession.interruptionNotification,
+            object: nil
+        )
     }
 
     deinit {
+        NotificationCenter.default.removeObserver(self)
         pathMonitor.cancel()
+    }
+
+    @objc private func handleAudioInterruption(_ notification: Notification) {
+        guard isRunning,
+              let info = notification.userInfo,
+              let typeVal = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: typeVal) else { return }
+        if type == .ended {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                guard let self, self.isRunning else { return }
+                if self.activeBackend == .cloudDeepgram || self.activeBackend == .localWhisper {
+                    self.startSharedAudioEngine()
+                }
+            }
+        }
     }
 
     private func wireCallbacks() {
@@ -215,52 +238,33 @@ final class HybridSpeechCoordinator {
 
         let inputNode = audioEngine.inputNode
         let hwFormat = inputNode.outputFormat(forBus: 0)
-        guard let targetFormat = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: 16000,
-            channels: 1,
-            interleaved: false
-        ), let converter = AVAudioConverter(from: hwFormat, to: targetFormat) else {
-            onError?("无法初始化 16kHz 音频转换器")
-            return
-        }
+        let inputRate = hwFormat.sampleRate > 0 ? hwFormat.sampleRate : 48000.0
+        let step = inputRate / 16000.0
 
         inputNode.removeTap(onBus: 0)
         inputNode.installTap(onBus: 0, bufferSize: 2048, format: hwFormat) { [weak self] buffer, _ in
             guard let self, self.isRunning else { return }
+            guard let floatPtr = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return }
 
-            let ratio = 16000.0 / hwFormat.sampleRate
-            let outFrames = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 1
-            guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outFrames) else { return }
-
-            var consumed = false
-            var convErr: NSError?
-            converter.convert(to: outBuf, error: &convErr) { _, outStatus in
-                if consumed {
-                    outStatus.pointee = .noDataNow
-                    return nil
-                }
-                consumed = true
-                outStatus.pointee = .haveData
-                return buffer
-            }
-
-            guard convErr == nil,
-                  let floatPtr = outBuf.floatChannelData?[0],
-                  outBuf.frameLength > 0 else { return }
-
-            let count = Int(outBuf.frameLength)
+            let inCount = Int(buffer.frameLength)
+            let outCount = max(1, Int(Double(inCount) / step))
             var sumSq: Float = 0
-            var pcm16 = [Int16](repeating: 0, count: count)
-            var floats = [Float](repeating: 0, count: count)
+            var pcm16 = [Int16](repeating: 0, count: outCount)
+            var floats = [Float](repeating: 0, count: outCount)
 
-            for i in 0..<count {
-                let s = max(-1.0, min(1.0, floatPtr[i]))
+            // Stateless linear resampler to 16kHz mono (never stalls on iOS variable buffer sizes!)
+            for i in 0..<outCount {
+                let srcPos = Double(i) * step
+                let idx0 = min(Int(srcPos), inCount - 1)
+                let idx1 = min(idx0 + 1, inCount - 1)
+                let frac = Float(srcPos - Double(idx0))
+                let rawSample = floatPtr[idx0] * (1.0 - frac) + floatPtr[idx1] * frac
+                let s = max(-1.0, min(1.0, rawSample))
                 floats[i] = s
                 sumSq += s * s
                 pcm16[i] = Int16(s * 32767.0)
             }
-            let rms = sqrt(sumSq / Float(count))
+            let rms = sqrt(sumSq / Float(outCount))
             DispatchQueue.main.async { self.onLevel?(rms) }
 
             if self.activeBackend == .cloudDeepgram {
@@ -290,6 +294,7 @@ final class HybridSpeechCoordinator {
         bufferLock.lock()
         whisperSamples.removeAll(keepingCapacity: true)
         whisperHasSpeech = false
+        whisperDecodingBusy = false
         whisperBufferStartedAt = Date()
         whisperLastInterimAt = Date.distantPast
         bufferLock.unlock()
@@ -350,18 +355,22 @@ final class HybridSpeechCoordinator {
 
         if let audioChunk = snapshotToDecode {
             let langCode = currentDirection == .zhToIt ? "zh" : "it"
-            Task { @MainActor in
-                let text = await self.whisperManager?.transcribeChunk(samples: audioChunk, languageCode: langCode)
+            let manager = self.whisperManager
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let text = await manager?.transcribeChunk(samples: audioChunk, languageCode: langCode)
+                guard let self else { return }
                 if !isFinalDecode {
                     self.bufferLock.lock()
                     self.whisperDecodingBusy = false
                     self.bufferLock.unlock()
                 }
                 guard let text, !text.isEmpty, self.isRunning, self.activeBackend == .localWhisper else { return }
-                if isFinalDecode {
-                    self.onFinal?(text)
-                } else {
-                    self.onInterim?(text)
+                DispatchQueue.main.async {
+                    if isFinalDecode {
+                        self.onFinal?(text)
+                    } else {
+                        self.onInterim?(text)
+                    }
                 }
             }
         }

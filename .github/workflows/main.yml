@@ -7,19 +7,18 @@ on:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Select Xcode 16
+      - name: Prepare source folder
         run: |
-          sudo xcode-select -s /Applications/Xcode_16.2.app/Contents/Developer 2>/dev/null || \
-          sudo xcode-select -s /Applications/Xcode_16.1.app/Contents/Developer 2>/dev/null || \
-          sudo xcode-select -s /Applications/Xcode_16.app/Contents/Developer 2>/dev/null || \
-          xcode-select -p
-          xcodebuild -version
+          if [ ! -d "ItalSync" ] && [ -d "ItalSync-iOS原生版源码/ItalSync" ]; then
+            cp -r "ItalSync-iOS原生版源码/ItalSync" ./ItalSync
+          fi
+          ls -la
 
       - name: Install XcodeGen
         run: brew install xcodegen

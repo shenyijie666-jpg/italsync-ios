@@ -1,6 +1,6 @@
 import Foundation
 
-/// Thread-safe, batched native iOS WebSocket client for Deepgram Nova-3:
+/// Thread-safe, batched native iOS WebSocket client for Deepgram Nova-2:
 /// - Serializes all state & sends on a single DispatchQueue (zero data races)
 /// - Batches 16kHz PCM16 into ~200ms frames (6400 bytes, ~5 frames/sec) so URLSessionWebSocketTask
 ///   NEVER overflows or drops after 1-2 sentences!
@@ -26,7 +26,7 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
             self.teardownLocked(notify: false, reason: nil)
 
             let lang = direction == .zhToIt ? "zh" : "it"
-            let model = direction == .zhToIt ? "nova-2" : "nova-3"
+            let model = "nova-2"
 
             var comps = URLComponents(string: "wss://api.deepgram.com/v1/listen")!
             comps.queryItems = [
@@ -101,7 +101,6 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
         queue.async { [weak self] in
             guard let self, self.isConnected, self.task != nil else { return }
             self.pendingAudio.append(data)
-            // Cap buffer to 2 seconds (64KB) to prevent unbounded memory growth
             if self.pendingAudio.count > 64_000 {
                 self.pendingAudio.removeFirst(self.pendingAudio.count - 64_000)
             }
@@ -111,7 +110,6 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
 
     private func drainSendQueueLocked() {
         guard isConnected, !isSending, let wsTask = task else { return }
-        // Wait until we have at least 6400 bytes (~200ms at 16kHz 16-bit mono)
         guard pendingAudio.count >= 6400 else { return }
 
         let chunk = pendingAudio
@@ -233,7 +231,7 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
     }
 
     static func testKey(_ apiKey: String) async throws {
-        let url = URL(string: "wss://api.deepgram.com/v1/listen?model=nova-3&language=it&encoding=linear16&sample_rate=16000")!
+        let url = URL(string: "wss://api.deepgram.com/v1/listen?model=nova-2&language=it&encoding=linear16&sample_rate=16000")!
         var req = URLRequest(url: url)
         req.setValue("Token \(apiKey.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
         let sess = URLSession(configuration: .default)

@@ -1,0 +1,49 @@
+name: ItalSync
+options:
+  bundleIdPrefix: com.italsync
+  deploymentTarget:
+    iOS: "18.0"
+  xcodeVersion: "16.0"
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "18.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    SUPPORTS_MACCATALYST: "NO"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+
+targets:
+  ItalSync:
+    type: application
+    platform: iOS
+    sources:
+      - path: ItalSync
+    info:
+      path: ItalSync/Info.plist
+      properties:
+        CFBundleDisplayName: ItalSync
+        CFBundleName: ItalSync
+        CFBundleShortVersionString: "1.0.0"
+        CFBundleVersion: "1"
+        UILaunchScreen:
+          UIColorName: ""
+        UIRequiresFullScreen: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSMicrophoneUsageDescription: "ItalSync 需要使用麦克风进行意大利语课堂实时语音识别与翻译。"
+        NSSpeechRecognitionUsageDescription: "ItalSync 使用苹果本地离线语音识别引擎将意大利语实时转写为文字。"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.italsync.app
+        INFOPLIST_FILE: ItalSync/Info.plist
+        GENERATE_INFOPLIST_FILE: "NO"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

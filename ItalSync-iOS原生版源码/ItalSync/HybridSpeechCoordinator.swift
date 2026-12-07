@@ -108,6 +108,7 @@ final class HybridSpeechCoordinator: NSObject {
         deepgram.onDisconnected = { [weak self] reason in
             guard let self, self.isRunning else { return }
             if self.currentMode == .autoHybrid {
+                self.onError?("Deepgram 不可用(\(reason ?? "未知原因"))，已切本地")
                 self.switchToLocalOffline()
                 self.scheduleDeepgramReconnect()
             } else if self.currentMode == .cloudDeepgram {

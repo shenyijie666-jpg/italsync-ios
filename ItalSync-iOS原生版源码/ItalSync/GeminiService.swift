@@ -26,18 +26,26 @@ enum GeminiService {
         recentContext: String
     ) async throws -> String {
         let dirDesc = direction == .zhToIt
-            ? "将以下中文精准、地道地翻译成意大利语"
-            : "将以下意大利语精准、流畅地翻译成自然简体中文（适合中国留学生阅读，去除机翻腔）"
+            ? "将用户的中文实时语音片段精准、地道地翻译成意大利语。"
+            : "将用户的意大利语实时语音片段精准、流畅地翻译成自然简体中文（适合中国留学生阅读，去除机翻腔）。"
 
         let glossHint = glossary.isEmpty
             ? ""
-            : "\n专业术语词表（必须优先使用）：" + glossary.prefix(30).map { "\($0.italian)=\($0.chinese)" }.joined(separator: "; ")
+            : "\n【专业术语表（必须优先使用）】：\n" + glossary.prefix(30).map { "\($0.italian)=\($0.chinese)" }.joined(separator: "; ")
 
-        let ctxHint = recentContext.isEmpty ? "" : "\n前文语境：\(recentContext)"
-        let prompt = "\(dirDesc)。只输出译文，不要引号或解释。\(glossHint)\(ctxHint)\n原文：\(original)"
+        let ctxHint = recentContext.isEmpty ? "" : "\n【前文参考（仅用于理解语境，绝对禁止重复翻译前文内容）】：\n\(recentContext)"
+
+        let sysPrompt = """
+        你是一名专业的实时同声传译引擎。\(dirDesc)
+        严格遵守以下规则：
+        1. 输入是实时语音识别切分出的片段，经常是不完整的半句话（可能缺少主语或动词）。请顺着语境直接译出对应的半句，不要强行补全，也绝对不要输出“这句话没有动词”、“句子不完整”等任何报错、语法点评或解释。
+        2. 只翻译用户发送的当前原文，绝对不要把【前文参考】里的内容再重复翻译一遍。
+        3. 只输出纯译文，不要加引号、前缀或多余标点。\(glossHint)\(ctxHint)
+        """
 
         let body: [String: Any] = [
-            "contents": [["role": "user", "parts": [["text": prompt]]]],
+            "system_instruction": ["parts": [["text": sysPrompt]]],
+            "contents": [["role": "user", "parts": [["text": original]]]],
             "generationConfig": ["temperature": 0.1, "maxOutputTokens": 256]
         ]
         return try await requestText(apiKey: apiKey, model: model, body: body)
@@ -54,15 +62,22 @@ enum GeminiService {
         onToken: @escaping @MainActor (String) -> Void
     ) async throws -> String {
         let dirDesc = direction == .zhToIt
-            ? "将以下中文精准、地道地翻译成意大利语"
-            : "将以下意大利语精准、流畅地翻译成自然简体中文（去除机翻腔）"
+            ? "将用户的中文实时语音片段精准、地道地翻译成意大利语。"
+            : "将用户的意大利语实时语音片段精准、流畅地翻译成自然简体中文（去除机翻腔）。"
 
         let glossHint = glossary.isEmpty
             ? ""
-            : "\n术语参考：" + glossary.prefix(20).map { "\($0.italian)=\($0.chinese)" }.joined(separator: "; ")
+            : "\n【专业术语表（必须优先使用）】：\n" + glossary.prefix(20).map { "\($0.italian)=\($0.chinese)" }.joined(separator: "; ")
 
-        let ctxHint = recentContext.isEmpty ? "" : "\n前文：\(recentContext)"
-        let prompt = "\(dirDesc)。只输出译文，不要引号或解释。\(glossHint)\(ctxHint)\n原文：\(original)"
+        let ctxHint = recentContext.isEmpty ? "" : "\n【前文参考（仅用于理解语境和衔接，绝对禁止重复翻译前文内容）】：\n\(recentContext)"
+
+        let sysPrompt = """
+        你是一名专业的实时同声传译引擎。\(dirDesc)
+        严格遵守以下规则：
+        1. 输入是实时语音识别切分出的片段，经常是不完整的半句话（可能缺少主语或动词）。请顺着语境直接译出对应的半句，不要强行补全，也绝对不要输出“这句话没有动词”、“句子不完整”等任何报错、语法点评或解释。
+        2. 只翻译用户发送的当前原文，绝对不要把【前文参考】里的内容再重复翻译一遍。
+        3. 只输出纯译文，不要加引号、前缀或多余标点。\(glossHint)\(ctxHint)
+        """
 
         let encodedModel = model.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? model
         let encodedKey = apiKey.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? apiKey
@@ -71,7 +86,8 @@ enum GeminiService {
         }
 
         let body: [String: Any] = [
-            "contents": [["role": "user", "parts": [["text": prompt]]]],
+            "system_instruction": ["parts": [["text": sysPrompt]]],
+            "contents": [["role": "user", "parts": [["text": original]]]],
             "generationConfig": ["temperature": 0.1, "maxOutputTokens": 256]
         ]
 

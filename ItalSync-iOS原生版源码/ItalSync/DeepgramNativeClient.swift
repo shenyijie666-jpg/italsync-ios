@@ -1,7 +1,9 @@
 import Foundation
 
-/// Native iOS URLSessionWebSocketTask client for Deepgram Nova-3 real-time Italian streaming
-final class DeepgramNativeClient {
+/// Native iOS URLSessionWebSocketTask client for Deepgram Nova-3
+/// Uses URLSessionWebSocketDelegate.didOpenWithProtocol so onConnected ONLY fires
+/// when the handshake truly succeeds (never interrupting local WhisperKit on failed reconnects!)
+final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
     private var task: URLSessionWebSocketTask?
     private var session: URLSession?
     private var keepAliveTimer: Timer?
@@ -20,7 +22,7 @@ final class DeepgramNativeClient {
         let model = direction == .zhToIt ? "nova-2" : "nova-3"
 
         var comps = URLComponents(string: "wss://api.deepgram.com/v1/listen")!
-        var items: [URLQueryItem] = [
+        comps.queryItems = [
             URLQueryItem(name: "model", value: model),
             URLQueryItem(name: "language", value: lang),
             URLQueryItem(name: "encoding", value: "linear16"),
@@ -32,15 +34,6 @@ final class DeepgramNativeClient {
             URLQueryItem(name: "endpointing", value: "350"),
             URLQueryItem(name: "utterance_end_ms", value: "950")
         ]
-        if model == "nova-3" {
-            for term in keyterms.prefix(12) {
-                let cleaned = term.trimmingCharacters(in: .whitespacesAndNewlines)
-                if cleaned.count >= 3 {
-                    items.append(URLQueryItem(name: "keyterm", value: cleaned))
-                }
-            }
-        }
-        comps.queryItems = items
 
         guard let url = comps.url else {
             onDisconnected?("无效的 Deepgram 地址")
@@ -53,14 +46,18 @@ final class DeepgramNativeClient {
 
         let cfg = URLSessionConfiguration.default
         cfg.waitsForConnectivity = false
-        let sess = URLSession(configuration: cfg)
+        let sess = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
         self.session = sess
 
         let wsTask = sess.webSocketTask(with: req)
         self.task = wsTask
-        self.isConnected = true
         wsTask.resume()
+    }
 
+    // Called ONLY when Deepgram truly accepts the WebSocket connection!
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
+        guard webSocketTask === self.task else { return }
+        self.isConnected = true
         DispatchQueue.main.async {
             self.onConnected?()
             self.keepAliveTimer?.invalidate()
@@ -69,6 +66,18 @@ final class DeepgramNativeClient {
             }
         }
         self.receiveLoop()
+    }
+
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        guard webSocketTask === self.task else { return }
+        disconnect(notify: true, reason: "连接已关闭 (\(closeCode.rawValue))")
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard task === self.task else { return }
+        if let error {
+            disconnect(notify: true, reason: error.localizedDescription)
+        }
     }
 
     func sendPCM16(_ data: Data) {
@@ -150,8 +159,9 @@ final class DeepgramNativeClient {
             self.keepAliveTimer = nil
         }
         flushAccumulated()
-        task?.cancel(with: .normalClosure, reason: nil)
+        let oldTask = task
         task = nil
+        oldTask?.cancel(with: .normalClosure, reason: nil)
         session?.invalidateAndCancel()
         session = nil
         if notify || wasConnected {

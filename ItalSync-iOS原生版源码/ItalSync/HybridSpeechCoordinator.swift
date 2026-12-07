@@ -67,6 +67,8 @@ final class HybridSpeechCoordinator {
     private func wireCallbacks() {
         deepgram.onConnected = { [weak self] in
             guard let self, self.isRunning else { return }
+            self.reconnectTimer?.invalidate()
+            self.reconnectTimer = nil
             self.stopAppleFallbackIfNeeded()
             self.clearWhisperBuffer()
             self.setBackend(.cloudDeepgram)
@@ -154,6 +156,7 @@ final class HybridSpeechCoordinator {
 
     private func switchToLocalOffline() {
         guard isRunning else { return }
+        if activeBackend == .localWhisper || activeBackend == .localApple { return }
         Task { @MainActor in
             let whisperReady = self.whisperManager?.isReadyInMemory ?? false
             if whisperReady {
@@ -162,7 +165,6 @@ final class HybridSpeechCoordinator {
                 self.clearWhisperBuffer()
                 self.setBackend(.localWhisper)
             } else {
-                // Fallback to Apple On-Device Speech if Whisper model not downloaded/loaded yet
                 self.stopSharedAudioEngine()
                 self.setBackend(.localApple)
                 self.appleFallback.start(
@@ -174,11 +176,9 @@ final class HybridSpeechCoordinator {
     }
 
     private func scheduleDeepgramReconnect() {
-        reconnectTimer?.invalidate()
-        guard isRunning, !deepgramKey.isEmpty else { return }
-        reconnectTimer = Timer.scheduledTimer(withTimeInterval: 6.0, repeats: true) { [weak self] _ in
+        guard isRunning, !deepgramKey.isEmpty, reconnectTimer == nil else { return }
+        reconnectTimer = Timer.scheduledTimer(withTimeInterval: 12.0, repeats: true) { [weak self] _ in
             guard let self, self.isRunning, self.isNetworkOnline, self.activeBackend != .cloudDeepgram else { return }
-            self.ensureSharedAudioEngineRunning()
             self.deepgram.connect(apiKey: self.deepgramKey, direction: self.currentDirection, keyterms: self.activeKeyterms)
         }
     }
@@ -297,7 +297,7 @@ final class HybridSpeechCoordinator {
 
     private func ingestWhisperSamples(_ samples: [Float], rms: Float) {
         let now = Date()
-        let isSpeech = rms >= 0.015
+        let isSpeech = rms >= 0.008
 
         bufferLock.lock()
         if isSpeech {

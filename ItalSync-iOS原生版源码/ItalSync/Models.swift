@@ -160,9 +160,48 @@ struct LectureSession: Identifiable, Codable, Equatable {
     }
 }
 
+enum SpeechEngineMode: String, Codable, CaseIterable, Identifiable {
+    case autoHybrid = "auto"
+    case cloudDeepgram = "deepgram"
+    case localOffline = "local"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .autoHybrid: return "智能切换"
+        case .cloudDeepgram: return "云端优先"
+        case .localOffline: return "纯离线"
+        }
+    }
+}
+
+enum ActiveEngineBadge: Equatable {
+    case idle
+    case cloudDeepgram
+    case localWhisper
+    case localApple
+
+    var title: String {
+        switch self {
+        case .idle: return "就绪"
+        case .cloudDeepgram: return "云端极速"
+        case .localWhisper: return "本地模型"
+        case .localApple: return "本地离线"
+        }
+    }
+
+    var isOffline: Bool {
+        self == .localWhisper || self == .localApple
+    }
+}
+
 struct AppSettings: Codable, Equatable {
     var geminiApiKey: String = ""
+    var deepgramApiKey: String = ""
     var geminiModel: String = "gemini-3.5-flash-lite"
+    var speechEngineMode: SpeechEngineMode = .autoHybrid
+    var whisperModelVariant: String = "openai_whisper-base"
     var aiAutoPolish: Bool = true
     var preferOnDeviceSpeech: Bool = true
     var fontSizeLevel: Int = 1 // 0=小, 1=中, 2=大

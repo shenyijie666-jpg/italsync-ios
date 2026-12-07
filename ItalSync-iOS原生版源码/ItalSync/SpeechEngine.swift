@@ -24,6 +24,10 @@ final class NativeSpeechEngine {
     var onLevel: ((Float) -> Void)?
     var onError: ((String) -> Void)?
 
+    static func supportsOnDevice(localeId: String) -> Bool {
+        SFSpeechRecognizer(locale: Locale(identifier: localeId))?.supportsOnDeviceRecognition ?? false
+    }
+
     func requestPermissions(completion: @escaping (Bool, String?) -> Void) {
         SFSpeechRecognizer.requestAuthorization { authStatus in
             DispatchQueue.main.async {

@@ -226,10 +226,21 @@ struct LiveTranscriptView: View {
 
                 Spacer()
 
-                Text(vm.isRecording ? "收音中" : "就绪")
-                    .font(.caption.bold())
-                    .foregroundStyle(vm.isRecording ? Color.green : Color.secondary)
-                    .frame(width: 54, alignment: .trailing)
+                HStack(spacing: 4) {
+                    if vm.isRecording {
+                        Circle()
+                            .fill(vm.activeEngineBadge.isOffline ? Color.blue : Color.green)
+                            .frame(width: 7, height: 7)
+                    }
+                    Text(vm.isRecording ? vm.activeEngineBadge.title : "就绪")
+                        .font(.caption.bold())
+                        .foregroundStyle(
+                            vm.isRecording
+                                ? (vm.activeEngineBadge.isOffline ? Color.blue : Color.green)
+                                : Color.secondary
+                        )
+                }
+                .frame(minWidth: 68, alignment: .trailing)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)

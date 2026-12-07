@@ -43,7 +43,7 @@ struct ContentView: View {
             await vm.runNativeTranslationLoop(session: session)
         }
         .sheet(isPresented: $showSettings) {
-            SettingsSheetView()
+            SettingsSheetView(whisperManager: vm.whisperManager)
                 .environmentObject(vm)
         }
         .sheet(isPresented: $showGlossary) {

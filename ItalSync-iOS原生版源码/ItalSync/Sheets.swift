@@ -2,11 +2,15 @@ import SwiftUI
 
 struct SettingsSheetView: View {
     @EnvironmentObject var vm: LectureViewModel
+    @ObservedObject var whisperManager: WhisperLocalManager
     @Environment(\.dismiss) private var dismiss
 
     @State private var testing = false
     @State private var testStatus: String? = nil
     @State private var testOk = false
+    @State private var testingDg = false
+    @State private var dgStatus: String? = nil
+    @State private var dgOk = false
 
     private let models = [
         "gemini-3.5-flash-lite",
@@ -14,15 +18,125 @@ struct SettingsSheetView: View {
         "gemini-4-carbon"
     ]
 
+    private let whisperVariants: [(String, String)] = [
+        ("openai_whisper-base", "WhisperKit Base（约 145 MB · 极速）"),
+        ("openai_whisper-small", "WhisperKit Small（约 250 MB · 更准）")
+    ]
+
     var body: some View {
         NavigationStack {
             Form {
-                Section("本地离线语言包引擎（0.1 秒极速 · 免费）") {
-                    Toggle("优先使用苹果本地离线语音识别", isOn: $vm.settings.preferOnDeviceSpeech)
-                    Toggle("定稿后由 Gemini AI 自动语境精翻", isOn: $vm.settings.aiAutoPolish)
-                    Text("首次打开实时翻译时，系统会自动弹窗提示下载「意大利语」与「简体中文」官方离线翻译包，下载一次即可永久本地极速运行。")
+                Section("智能混合模式（网络波动自动切离线）") {
+                    Picker("收音模式", selection: $vm.settings.speechEngineMode) {
+                        ForEach(SpeechEngineMode.allCases) { m in
+                            Text(m.label).tag(m)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    Text("推荐「智能切换」：网络好时自动用 Deepgram 极速收音；教室网络波动或断网时，0 秒无缝切到本地离线模型，网络恢复自动切回。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                }
+
+                Section("本地离线包管理（对标 LecSync 本地模式）") {
+                    // 1. Independent Local WhisperKit Speech Model
+                    Picker("离线语音模型", selection: $vm.settings.whisperModelVariant) {
+                        ForEach(whisperVariants, id: \.0) { id, title in
+                            Text(title).tag(id)
+                        }
+                    }
+
+                    HStack {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("独立本地语音识别模型")
+                                .font(.subheadline.bold())
+                            Text(whisperManager.downloadStatus)
+                                .font(.caption)
+                                .foregroundStyle(whisperManager.isDownloaded ? Color.green : Color.orange)
+                        }
+                        Spacer()
+                        if whisperManager.isDownloading {
+                            ProgressView()
+                        } else if whisperManager.isDownloaded {
+                            Button("删除", role: .destructive) {
+                                whisperManager.deleteModel()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        } else {
+                            Button("下载") {
+                                Task {
+                                    await whisperManager.downloadAndLoad(modelVariant: vm.settings.whisperModelVariant)
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+                    }
+
+                    // 2. Apple Native Offline Translation Pack (Italiano <-> 中文)
+                    HStack {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Italiano ⇆ 中文 离线翻译包")
+                                .font(.subheadline.bold())
+                            Text(vm.offlinePackStatusText)
+                                .font(.caption)
+                                .foregroundStyle(vm.isOfflinePackInstalled ? Color.green : Color.orange)
+                        }
+                        Spacer()
+                        if vm.isOfflinePackInstalled {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(Color.green)
+                                .font(.title3)
+                        } else {
+                            Button("下载") {
+                                dismiss()
+                                vm.triggerOfflinePackDownload()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+                    }
+
+                    Toggle("定稿后由 Gemini AI 自动语境精翻", isOn: $vm.settings.aiAutoPolish)
+                }
+                .onAppear {
+                    Task { await vm.checkOfflinePacksStatus() }
+                }
+
+                Section("Deepgram 云端收音 Key（送 $200 免费）") {
+                    SecureField("粘贴 Deepgram API Key", text: $vm.settings.deepgramApiKey)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    Button {
+                        Task {
+                            testingDg = true
+                            dgStatus = nil
+                            do {
+                                try await DeepgramNativeClient.testKey(vm.settings.deepgramApiKey)
+                                dgOk = true
+                                dgStatus = "Deepgram 连接成功！"
+                            } catch {
+                                dgOk = false
+                                dgStatus = "连接失败：\(error.localizedDescription)"
+                            }
+                            testingDg = false
+                        }
+                    } label: {
+                        HStack {
+                            Text(testingDg ? "测试中…" : "测试 Deepgram 连接")
+                            if testingDg { Spacer(); ProgressView() }
+                        }
+                    }
+                    .disabled(testingDg || vm.settings.deepgramApiKey.trimmingCharacters(in: .whitespaces).isEmpty)
+
+                    if let dgStatus {
+                        Text(dgStatus)
+                            .font(.caption)
+                            .foregroundStyle(dgOk ? Color.green : Color.red)
+                    }
                 }
 
                 Section("Gemini AI 配置（精翻 / 笔记 / 问答 / 区分发言人）") {

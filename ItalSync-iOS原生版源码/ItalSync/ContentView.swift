@@ -5,6 +5,10 @@ struct ContentView: View {
     @EnvironmentObject var vm: LectureViewModel
     @Environment(\.horizontalSizeClass) private var hSizeClass
 
+    @State private var showSplash = true
+    @State private var splashScale: CGFloat = 0.82
+    @State private var splashOpacity: Double = 0.0
+
     @State private var showHome = false
     @State private var selectedTab = 0 // 0=实录, 1=AI笔记, 2=AI问答
     @State private var rightPaneTab = 0 // 0=AI笔记, 1=AI问答 (for iPad split)
@@ -20,40 +24,101 @@ struct ContentView: View {
     }
 
     var body: some View {
-        Group {
-            if showHome {
-                HomeDashboardView(
-                    onSelectSession: { id in
-                        vm.selectSession(id)
-                        showHome = false
-                    },
-                    onStartNew: { dir in
-                        vm.createAndSelectSession(direction: dir)
-                        showHome = false
-                        vm.startRecording()
-                    },
-                    onOpenSettings: { showSettings = true }
-                )
-            } else {
-                lectureDetailView
+        ZStack {
+            Group {
+                if showHome {
+                    HomeDashboardView(
+                        onSelectSession: { id in
+                            vm.selectSession(id)
+                            showHome = false
+                        },
+                        onStartNew: { dir in
+                            vm.createAndSelectSession(direction: dir)
+                            showHome = false
+                            vm.startRecording()
+                        },
+                        onOpenSettings: { showSettings = true }
+                    )
+                } else {
+                    lectureDetailView
+                }
+            }
+            // Attach Apple's native iOS 18 offline TranslationSession loop here
+            .translationTask(vm.translationConfig) { session in
+                await vm.runNativeTranslationLoop(session: session)
+            }
+            .sheet(isPresented: $showSettings) {
+                SettingsSheetView(whisperManager: vm.whisperManager)
+                    .environmentObject(vm)
+            }
+            .sheet(isPresented: $showGlossary) {
+                GlossarySheetView()
+                    .environmentObject(vm)
+            }
+            .alert("修改课程名称", isPresented: $showRenameTitle) {
+                TextField("课程名称", text: $titleDraft)
+                Button("取消", role: .cancel) {}
+                Button("保存") { vm.updateTitle(titleDraft) }
+            }
+
+            if showSplash {
+                splashOverlay
+                    .transition(.opacity)
+                    .zIndex(99)
             }
         }
-        // Attach Apple's native iOS 18 offline TranslationSession loop here
-        .translationTask(vm.translationConfig) { session in
-            await vm.runNativeTranslationLoop(session: session)
+        .onAppear {
+            withAnimation(.spring(response: 0.55, dampingFraction: 0.72)) {
+                splashScale = 1.0
+                splashOpacity = 1.0
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.1) {
+                withAnimation(.easeOut(duration: 0.35)) {
+                    showSplash = false
+                }
+            }
         }
-        .sheet(isPresented: $showSettings) {
-            SettingsSheetView(whisperManager: vm.whisperManager)
-                .environmentObject(vm)
-        }
-        .sheet(isPresented: $showGlossary) {
-            GlossarySheetView()
-                .environmentObject(vm)
-        }
-        .alert("修改课程名称", isPresented: $showRenameTitle) {
-            TextField("课程名称", text: $titleDraft)
-            Button("取消", role: .cancel) {}
-            Button("保存") { vm.updateTitle(titleDraft) }
+    }
+
+    private var splashOverlay: some View {
+        ZStack {
+            LinearGradient(
+                colors: [Color.white, Color.blue.opacity(0.08)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .ignoresSafeArea()
+
+            VStack(spacing: 16) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 24, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [Color.blue, Color.indigo],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .frame(width: 84, height: 84)
+                        .shadow(color: Color.blue.opacity(0.28), radius: 16, y: 8)
+
+                    Image(systemName: "waveform.and.mic")
+                        .font(.system(size: 36, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+
+                VStack(spacing: 4) {
+                    Text("ItalSync")
+                        .font(.system(size: 28, weight: .bold, design: .rounded))
+                        .foregroundStyle(Color.primary)
+
+                    Text("意大利语课堂实时双语同传")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .scaleEffect(splashScale)
+            .opacity(splashOpacity)
         }
     }
 

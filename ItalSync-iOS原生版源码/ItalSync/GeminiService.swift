@@ -43,6 +43,74 @@ enum GeminiService {
         return try await requestText(apiKey: apiKey, model: model, body: body)
     }
 
+    /// Real-time SSE Streaming Gemini Translation (0.3s first token, live word-by-word!)
+    static func streamTranslate(
+        apiKey: String,
+        model: String,
+        original: String,
+        direction: DirectionMode,
+        glossary: [GlossaryItem],
+        recentContext: String,
+        onToken: @escaping @MainActor (String) -> Void
+    ) async throws -> String {
+        let dirDesc = direction == .zhToIt
+            ? "将以下中文精准、地道地翻译成意大利语"
+            : "将以下意大利语精准、流畅地翻译成自然简体中文（去除机翻腔）"
+
+        let glossHint = glossary.isEmpty
+            ? ""
+            : "\n术语参考：" + glossary.prefix(20).map { "\($0.italian)=\($0.chinese)" }.joined(separator: "; ")
+
+        let ctxHint = recentContext.isEmpty ? "" : "\n前文：\(recentContext)"
+        let prompt = "\(dirDesc)。只输出译文，不要引号或解释。\(glossHint)\(ctxHint)\n原文：\(original)"
+
+        let encodedModel = model.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? model
+        let encodedKey = apiKey.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? apiKey
+        guard let url = URL(string: "\(base)/\(encodedModel):streamGenerateContent?alt=sse&key=\(encodedKey)") else {
+            throw NSError(domain: "Gemini", code: -1, userInfo: [NSLocalizedDescriptionKey: "无效地址"])
+        }
+
+        let body: [String: Any] = [
+            "contents": [["role": "user", "parts": [["text": prompt]]]],
+            "generationConfig": ["temperature": 0.1, "maxOutputTokens": 256]
+        ]
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        req.timeoutInterval = 15
+
+        let (bytes, response) = try await URLSession.shared.bytes(for: req)
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(code) else {
+            throw NSError(domain: "Gemini", code: code, userInfo: [NSLocalizedDescriptionKey: "Gemini 流式翻译错误 (\(code))"])
+        }
+
+        var full = ""
+        for try await line in bytes.lines {
+            if Task.isCancelled { break }
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.hasPrefix("data:") else { continue }
+            let jsonStr = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !jsonStr.isEmpty, jsonStr != "[DONE]",
+                  let data = jsonStr.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let candidates = obj["candidates"] as? [[String: Any]],
+                  let content = candidates.first?["content"] as? [String: Any],
+                  let parts = content["parts"] as? [[String: Any]],
+                  let delta = parts.first?["text"] as? String,
+                  !delta.isEmpty else { continue }
+
+            full += delta
+            let snapshot = full.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !snapshot.isEmpty {
+                await onToken(snapshot)
+            }
+        }
+        return full.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     static func generateLectureNotes(
         apiKey: String,
         model: String,

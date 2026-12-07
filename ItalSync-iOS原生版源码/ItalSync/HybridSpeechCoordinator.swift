@@ -94,6 +94,7 @@ final class HybridSpeechCoordinator: NSObject {
             self.reconnectTimer = nil
             self.stopAppleFallbackIfNeeded()
             self.clearWhisperBuffer()
+            self.ensureSharedAudioEngineRunning()
             self.setBackend(.cloudDeepgram)
         }
         deepgram.onInterim = { [weak self] text in
@@ -104,14 +105,14 @@ final class HybridSpeechCoordinator: NSObject {
             guard let self, self.activeBackend == .cloudDeepgram else { return }
             self.onFinal?(text)
         }
-        deepgram.onDisconnected = { [weak self] _ in
+        deepgram.onDisconnected = { [weak self] reason in
             guard let self, self.isRunning else { return }
-            // Network dropped or Deepgram failed -> seamlessly switch to local offline model!
             if self.currentMode == .autoHybrid {
                 self.switchToLocalOffline()
                 self.scheduleDeepgramReconnect()
             } else if self.currentMode == .cloudDeepgram {
-                self.onError?("Deepgram 连接中断，正在尝试重连…")
+                let detail = reason.map { " (\($0))" } ?? ""
+                self.onError?("Deepgram 连接中断\(detail)，正在尝试重连…")
                 self.scheduleDeepgramReconnect()
             }
         }

@@ -47,6 +47,8 @@ final class LectureViewModel: ObservableObject {
     private var wakeContinuation: AsyncStream<Void>.Continuation?
     private var isTranslationLoopActive = false
     private var lastInterimPushAt = Date.distantPast
+    private var lastLiveAiInterimAt = Date.distantPast
+    private var liveAiInterimTask: Task<Void, Never>? = nil
 
     private let sessionsKey = "italsync_native_sessions_v1"
     private let settingsKey = "italsync_native_settings_v1"
@@ -190,12 +192,10 @@ final class LectureViewModel: ObservableObject {
                 }
 
                 if let (segId, _) = nextFinal {
+                    // Only overwrite with offline translation if Gemini hasn't already started polishing this segment
                     updateSegment(segId) { seg in
-                        seg.translation = translated
-                    }
-                    if settings.aiAutoPolish && !settings.geminiApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && textToTranslate.count >= 16 {
-                        Task {
-                            await self.runPass2GeminiPolish(segmentId: segId, original: textToTranslate)
+                        if !seg.isAiPolished {
+                            seg.translation = translated
                         }
                     }
                 } else {
@@ -227,7 +227,7 @@ final class LectureViewModel: ObservableObject {
         return nil
     }
 
-    private func runPass2GeminiPolish(segmentId: UUID, original: String) async {
+    private func runStreamingGeminiPolish(segmentId: UUID, original: String) async {
         let key = settings.geminiApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { return }
         let items = activeGlossary?.items ?? []
@@ -235,17 +235,22 @@ final class LectureViewModel: ObservableObject {
         let prevCtx = activeSession.segments.suffix(3).dropLast().map(\.original).joined(separator: " ")
 
         do {
-            let polished = try await GeminiService.polishTranslation(
+            let finalPolished = try await GeminiService.streamTranslate(
                 apiKey: key,
                 model: settings.geminiModel,
                 original: original,
                 direction: dir,
                 glossary: items,
                 recentContext: prevCtx
-            )
-            if !polished.isEmpty {
+            ) { [weak self] partial in
+                self?.updateSegment(segmentId) { seg in
+                    seg.translation = partial
+                    seg.isAiPolished = true
+                }
+            }
+            if !finalPolished.isEmpty {
                 updateSegment(segmentId) { seg in
-                    seg.translation = polished
+                    seg.translation = finalPolished
                     seg.isAiPolished = true
                 }
             }
@@ -273,9 +278,36 @@ final class LectureViewModel: ObservableObject {
                 self.pendingInterimText = text
                 self.wakeContinuation?.yield(())
             }
+
+            // Live real-time AI streaming translation during speech (throttled to 1.4s to stay rate-safe)
+            let key = self.settings.geminiApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if self.settings.aiAutoPolish && !key.isEmpty && text.count >= 18 && now.timeIntervalSince(self.lastLiveAiInterimAt) >= 1.4 {
+                self.lastLiveAiInterimAt = now
+                self.liveAiInterimTask?.cancel()
+                let items = self.activeGlossary?.items ?? []
+                let dir = self.activeSession.direction
+                let model = self.settings.geminiModel
+                let prevCtx = self.activeSession.segments.suffix(2).map(\.original).joined(separator: " ")
+                self.liveAiInterimTask = Task { [weak self] in
+                    _ = try? await GeminiService.streamTranslate(
+                        apiKey: key,
+                        model: model,
+                        original: text,
+                        direction: dir,
+                        glossary: items,
+                        recentContext: prevCtx
+                    ) { [weak self] partial in
+                        guard let self, !self.interimOriginal.isEmpty else { return }
+                        self.interimTranslation = partial
+                    }
+                }
+            }
         }
         hybridSpeech.onFinal = { [weak self] finalText in
             guard let self else { return }
+            self.liveAiInterimTask?.cancel()
+            self.liveAiInterimTask = nil
+
             let sec = Int(Date().timeIntervalSince(self.startTime)) + self.baseElapsed
             let items = self.activeGlossary?.items ?? []
             let matchedKw = OfflineGlossary.matchKeywords(in: finalText, items: items)
@@ -294,14 +326,23 @@ final class LectureViewModel: ObservableObject {
             self.sessions[self.activeSessionIndex].segments.append(seg)
             self.saveAll()
             self.pendingFinalJobs.append((seg.id, finalText))
+
+            // 0ms head-start: launch Gemini SSE streaming IMMEDIATELY in parallel with Apple offline!
+            if self.settings.aiAutoPolish && !self.settings.geminiApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && finalText.count >= 8 {
+                Task {
+                    await self.runStreamingGeminiPolish(segmentId: seg.id, original: finalText)
+                }
+            }
+
             if self.isTranslationLoopActive {
                 self.wakeContinuation?.yield(())
             } else {
-                // Emergency fallback if Apple TranslationSession loop isn't active yet
                 let dir = self.activeSession.direction
                 Task {
                     if let fallback = await Self.fallbackFastTranslate(text: finalText, direction: dir) {
-                        self.updateSegment(seg.id) { $0.translation = fallback }
+                        self.updateSegment(seg.id) { seg in
+                            if !seg.isAiPolished { seg.translation = fallback }
+                        }
                     }
                     self.refreshTranslationConfig()
                 }

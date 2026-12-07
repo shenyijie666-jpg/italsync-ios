@@ -137,7 +137,7 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + 8, repeating: 8)
         timer.setEventHandler { [weak self] in
-            guard let self, self.isConnected, let wsTask = self.task else { return }
+            guard let self, self.isConnected, !self.isSending, let wsTask = self.task else { return }
             wsTask.send(.string("{\"type\":\"KeepAlive\"}")) { _ in }
         }
         timer.resume()

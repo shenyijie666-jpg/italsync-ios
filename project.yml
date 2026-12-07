@@ -48,6 +48,8 @@ targets:
           - UIInterfaceOrientationLandscapeRight
         NSMicrophoneUsageDescription: "ItalSync 需要使用麦克风进行意大利语课堂实时语音识别与翻译。"
         NSSpeechRecognitionUsageDescription: "ItalSync 使用本地离线语音识别引擎将意大利语实时转写为文字。"
+        UIBackgroundModes:
+          - audio
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.italsync.app

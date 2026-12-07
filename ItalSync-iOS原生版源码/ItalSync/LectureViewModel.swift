@@ -279,3 +279,294 @@ final class LectureViewModel: ObservableObject {
                 self.wakeContinuation?.yield(())
             }
         }
+        hybridSpeech.onFinal = { [weak self] finalText in
+            guard let self else { return }
+
+            let sec = Int(Date().timeIntervalSince(self.startTime)) + self.baseElapsed
+            let items = self.activeGlossary?.items ?? []
+            let matchedKw = OfflineGlossary.matchKeywords(in: finalText, items: items)
+            let draftTrans = self.interimTranslation.isEmpty ? "翻译中…" : self.interimTranslation
+
+            let seg = TranscriptSegment(
+                elapsedSec: sec,
+                original: finalText,
+                translation: draftTrans,
+                keywords: matchedKw
+            )
+            self.interimOriginal = ""
+            self.interimTranslation = ""
+            self.pendingInterimText = nil
+
+            self.sessions[self.activeSessionIndex].segments.append(seg)
+            self.saveAll()
+            self.pendingFinalJobs.append((seg.id, finalText))
+
+            // 0ms head-start: launch Gemini SSE streaming IMMEDIATELY in parallel with Apple offline!
+            if self.settings.aiAutoPolish && !self.settings.geminiApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && finalText.count >= 8 {
+                Task {
+                    await self.runStreamingGeminiPolish(segmentId: seg.id, original: finalText)
+                }
+            }
+
+            if self.isTranslationLoopActive {
+                self.wakeContinuation?.yield(())
+            } else {
+                let dir = self.activeSession.direction
+                Task {
+                    if let fallback = await Self.fallbackFastTranslate(text: finalText, direction: dir) {
+                        self.updateSegment(seg.id, persist: true) { seg in
+                            if !seg.isAiPolished { seg.translation = fallback }
+                        }
+                    }
+                    self.refreshTranslationConfig()
+                }
+            }
+        }
+    }
+
+    func toggleRecording() {
+        if isRecording {
+            stopRecording()
+        } else {
+            startRecording()
+        }
+    }
+
+    func startRecording() {
+        errorBanner = nil
+        hybridSpeech.requestPermissions { [weak self] ok, err in
+            guard let self else { return }
+            guard ok else {
+                self.errorBanner = err
+                return
+            }
+            self.baseElapsed = self.activeSession.durationSec
+            self.startTime = Date()
+            self.elapsedSec = self.baseElapsed
+            self.isRecording = true
+            UIApplication.shared.isIdleTimerDisabled = true
+
+            let terms = self.activeGlossary?.items.map(\.italian) ?? []
+            self.hybridSpeech.start(
+                mode: self.settings.speechEngineMode,
+                direction: self.activeSession.direction,
+                deepgramKey: self.settings.deepgramApiKey,
+                keyterms: terms,
+                preferOnDeviceApple: self.settings.preferOnDeviceSpeech
+            )
+            self.timer?.invalidate()
+            self.timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isRecording else { return }
+                    self.elapsedSec = Int(Date().timeIntervalSince(self.startTime)) + self.baseElapsed
+                }
+            }
+        }
+    }
+
+    func stopRecording() {
+        guard isRecording else { return }
+        timer?.invalidate()
+        timer = nil
+        hybridSpeech.stop()
+        isRecording = false
+        interimOriginal = ""
+        interimTranslation = ""
+        UIApplication.shared.isIdleTimerDisabled = false
+        sessions[activeSessionIndex].durationSec = elapsedSec
+        saveAll()
+    }
+
+    func toggleDirection() {
+        let wasRecording = isRecording
+        if wasRecording { stopRecording() }
+        let next: DirectionMode = activeSession.direction == .itToZh ? .zhToIt : .itToZh
+        sessions[activeSessionIndex].direction = next
+        saveAll()
+        refreshTranslationConfig()
+        if wasRecording { startRecording() }
+    }
+
+    func createAndSelectSession(direction: DirectionMode) {
+        if isRecording { stopRecording() }
+        let s = Self.makeNewSession(direction: direction)
+        sessions.insert(s, at: 0)
+        activeSessionId = s.id
+        elapsedSec = 0
+        saveAll()
+        refreshTranslationConfig()
+    }
+
+    func selectSession(_ id: UUID) {
+        if isRecording { stopRecording() }
+        activeSessionId = id
+        elapsedSec = activeSession.durationSec
+        refreshTranslationConfig()
+    }
+
+    func deleteSession(_ id: UUID) {
+        if sessions.count <= 1 { return }
+        sessions.removeAll(where: { $0.id == id })
+        if activeSessionId == id {
+            activeSessionId = sessions[0].id
+        }
+        saveAll()
+    }
+
+    func updateTitle(_ newTitle: String) {
+        let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        sessions[activeSessionIndex].title = trimmed
+        saveAll()
+    }
+
+    func toggleBookmark(_ segmentId: UUID) {
+        updateSegment(segmentId) { $0.bookmarked.toggle() }
+    }
+
+    func renameSpeaker(_ speakerId: Int, name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        sessions[activeSessionIndex].speakerNames[speakerId] = trimmed
+        saveAll()
+    }
+
+    func selectGlossary(_ packId: String?) {
+        sessions[activeSessionIndex].glossaryPackId = packId
+        saveAll()
+    }
+
+    func addGlossaryTerm(packId: String, italian: String, chinese: String) {
+        guard let idx = glossaries.firstIndex(where: { $0.id == packId }) else { return }
+        glossaries[idx].items.insert(GlossaryItem(italian: italian, chinese: chinese), at: 0)
+        saveAll()
+    }
+
+    func deleteGlossaryTerm(packId: String, itemId: UUID) {
+        guard let idx = glossaries.firstIndex(where: { $0.id == packId }) else { return }
+        glossaries[idx].items.removeAll(where: { $0.id == itemId })
+        saveAll()
+    }
+
+    func generateNotes() async {
+        let key = settings.geminiApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else {
+            errorBanner = "请先在右上角 ⚙️ 设置中填入 Gemini API Key，即可生成 AI 笔记。"
+            return
+        }
+        guard !activeSession.segments.isEmpty else { return }
+
+        isGeneratingNotes = true
+        errorBanner = nil
+        do {
+            let notes = try await GeminiService.generateLectureNotes(
+                apiKey: key,
+                model: settings.geminiModel,
+                title: activeSession.title,
+                segments: activeSession.segments,
+                glossary: activeGlossary?.items ?? []
+            )
+            sessions[activeSessionIndex].notes = notes
+            saveAll()
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+        isGeneratingNotes = false
+    }
+
+    func askAssistant(_ question: String) async {
+        let key = settings.geminiApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else {
+            errorBanner = "请先在右上角 ⚙️ 设置中填入 Gemini API Key。"
+            return
+        }
+        let q = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return }
+
+        let userMsg = ChatMessage(isUser: true, content: q)
+        sessions[activeSessionIndex].chat.append(userMsg)
+        saveAll()
+
+        isAskingAI = true
+        do {
+            let reply = try await GeminiService.askAssistant(
+                apiKey: key,
+                model: settings.geminiModel,
+                title: activeSession.title,
+                segments: activeSession.segments,
+                history: activeSession.chat.dropLast(),
+                question: q
+            )
+            sessions[activeSessionIndex].chat.append(ChatMessage(isUser: false, content: reply))
+            saveAll()
+        } catch {
+            sessions[activeSessionIndex].chat.append(
+                ChatMessage(isUser: false, content: "请求失败：\(error.localizedDescription)")
+            )
+        }
+        isAskingAI = false
+    }
+
+    func assignSpeakersAI() async {
+        let key = settings.geminiApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else {
+            errorBanner = "请先在 ⚙️ 设置中填入 Gemini API Key。"
+            return
+        }
+        guard !activeSession.segments.isEmpty else { return }
+
+        isAssigningSpeakers = true
+        errorBanner = nil
+        do {
+            let map = try await GeminiService.assignSpeakers(
+                apiKey: key,
+                model: settings.geminiModel,
+                segments: activeSession.segments
+            )
+            for idx in sessions[activeSessionIndex].segments.indices {
+                let id = sessions[activeSessionIndex].segments[idx].id
+                if let spk = map[id] {
+                    sessions[activeSessionIndex].segments[idx].speakerId = spk
+                }
+            }
+            saveAll()
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+        isAssigningSpeakers = false
+    }
+
+    private func updateSegment(_ id: UUID, persist: Bool = true, mutate: (inout TranscriptSegment) -> Void) {
+        for sessIdx in sessions.indices {
+            if let segIdx = sessions[sessIdx].segments.firstIndex(where: { $0.id == id }) {
+                mutate(&sessions[sessIdx].segments[segIdx])
+                if persist {
+                    saveAll()
+                }
+                return
+            }
+        }
+    }
+
+    func saveAll() {
+        if let d = try? JSONEncoder().encode(sessions) { UserDefaults.standard.set(d, forKey: sessionsKey) }
+        if let d = try? JSONEncoder().encode(settings) { UserDefaults.standard.set(d, forKey: settingsKey) }
+        if let d = try? JSONEncoder().encode(glossaries) { UserDefaults.standard.set(d, forKey: glossariesKey) }
+    }
+
+    private func loadAll() {
+        if let d = UserDefaults.standard.data(forKey: sessionsKey),
+           let decoded = try? JSONDecoder().decode([LectureSession].self, from: d) {
+            sessions = decoded
+        }
+        if let d = UserDefaults.standard.data(forKey: settingsKey),
+           let decoded = try? JSONDecoder().decode(AppSettings.self, from: d) {
+            settings = decoded
+        }
+        if let d = UserDefaults.standard.data(forKey: glossariesKey),
+           let decoded = try? JSONDecoder().decode([GlossaryPack].self, from: d),
+           !decoded.isEmpty {
+            glossaries = decoded
+        }
+    }
+}

@@ -45,7 +45,6 @@ final class LectureViewModel: ObservableObject {
     private var pendingInterimText: String? = nil
     private var pendingFinalJobs: [(UUID, String)] = []
     private var wakeContinuation: AsyncStream<Void>.Continuation?
-    private var wakeStream: AsyncStream<Void>?
     private var lastInterimPushAt = Date.distantPast
 
     private let sessionsKey = "italsync_native_sessions_v1"
@@ -62,7 +61,6 @@ final class LectureViewModel: ObservableObject {
             activeSessionId = sessions[0].id
         }
         hybridSpeech.whisperManager = whisperManager
-        setupTranslationStream()
         refreshTranslationConfig()
         wireSpeechCallbacks()
         Task {
@@ -92,12 +90,6 @@ final class LectureViewModel: ObservableObject {
             direction: direction,
             glossaryPackId: "preset-academic"
         )
-    }
-
-    private func setupTranslationStream() {
-        let (stream, continuation) = AsyncStream<Void>.makeStream()
-        self.wakeStream = stream
-        self.wakeContinuation = continuation
     }
 
     func refreshTranslationConfig() {
@@ -137,7 +129,7 @@ final class LectureViewModel: ObservableObject {
     func triggerOfflinePackDownload() {
         let dir = activeSession.direction
         translationConfig = nil
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
             self.translationConfig = TranslationSession.Configuration(
                 source: Locale.Language(identifier: dir.sourceLangId),
                 target: Locale.Language(identifier: dir.targetLangId)
@@ -146,7 +138,12 @@ final class LectureViewModel: ObservableObject {
     }
 
     /// Zero-backlog translation loop inside SwiftUI's `.translationTask(vm.translationConfig)`
+    /// Creates a FRESH AsyncStream every time `.translationTask` starts so restarts never break!
     func runNativeTranslationLoop(session: TranslationSession) async {
+        let (stream, continuation) = AsyncStream<Void>.makeStream()
+        self.wakeContinuation?.finish()
+        self.wakeContinuation = continuation
+
         do {
             try await session.prepareTranslation()
             await checkOfflinePacksStatus()
@@ -154,10 +151,14 @@ final class LectureViewModel: ObservableObject {
             await checkOfflinePacksStatus()
         }
 
-        guard let stream = wakeStream else { return }
+        // Immediately wake if any text arrived while prepareTranslation was running
+        if pendingInterimText != nil || !pendingFinalJobs.isEmpty {
+            continuation.yield(())
+        }
+
         for await _ in stream {
-            while true {
-                // Always prioritize committed final sentences first, then latest interim only (drop stale!)
+            if Task.isCancelled { break }
+            while !Task.isCancelled {
                 let nextFinal: (UUID, String)? = pendingFinalJobs.isEmpty ? nil : pendingFinalJobs.removeFirst()
                 let nextInterim: String? = nextFinal == nil ? pendingInterimText : nil
                 if nextFinal == nil {
@@ -180,7 +181,8 @@ final class LectureViewModel: ObservableObject {
                         let response = try await session.translate(textToTranslate)
                         translated = response.targetText
                     } catch {
-                        translated = textToTranslate
+                        // Fallback to fast online translation if Apple offline pack isn't downloaded yet
+                        translated = (await Self.fallbackFastTranslate(text: textToTranslate, direction: dir)) ?? textToTranslate
                     }
                 }
 
@@ -200,6 +202,26 @@ final class LectureViewModel: ObservableObject {
                 }
             }
         }
+    }
+
+    private static func fallbackFastTranslate(text: String, direction: DirectionMode) async -> String? {
+        let sl = direction == .zhToIt ? "zh-CN" : "it"
+        let tl = direction == .zhToIt ? "it" : "zh-CN"
+        guard let q = text.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "https://translate.googleapis.com/translate_a/single?client=gtx&sl=\(sl)&tl=\(tl)&dt=t&q=\(q)") else {
+            return nil
+        }
+        do {
+            let (data, _) = try await URLSession.shared.data(from: url)
+            if let root = try JSONSerialization.jsonObject(with: data) as? [Any],
+               let arr = root.first as? [Any] {
+                let joined = arr.compactMap { ($0 as? [Any])?.first as? String }.joined()
+                return joined.isEmpty ? nil : joined
+            }
+        } catch {
+            return nil
+        }
+        return nil
     }
 
     private func runPass2GeminiPolish(segmentId: UUID, original: String) async {

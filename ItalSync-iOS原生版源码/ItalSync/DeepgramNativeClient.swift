@@ -58,25 +58,17 @@ final class DeepgramNativeClient {
 
         let wsTask = sess.webSocketTask(with: req)
         self.task = wsTask
+        self.isConnected = true
         wsTask.resume()
 
-        // Verify handshake with ping
-        wsTask.sendPing { [weak self] error in
-            guard let self else { return }
-            if let error {
-                self.disconnect(notify: true, reason: error.localizedDescription)
-                return
+        DispatchQueue.main.async {
+            self.onConnected?()
+            self.keepAliveTimer?.invalidate()
+            self.keepAliveTimer = Timer.scheduledTimer(withTimeInterval: 8.0, repeats: true) { [weak self] _ in
+                self?.sendKeepAlive()
             }
-            self.isConnected = true
-            DispatchQueue.main.async {
-                self.onConnected?()
-                self.keepAliveTimer?.invalidate()
-                self.keepAliveTimer = Timer.scheduledTimer(withTimeInterval: 8.0, repeats: true) { [weak self] _ in
-                    self?.sendKeepAlive()
-                }
-            }
-            self.receiveLoop()
         }
+        self.receiveLoop()
     }
 
     func sendPCM16(_ data: Data) {

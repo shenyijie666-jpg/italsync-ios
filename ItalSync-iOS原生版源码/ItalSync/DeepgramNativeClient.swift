@@ -52,10 +52,13 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
                 "Token \(apiKey.trimmingCharacters(in: .whitespacesAndNewlines))",
                 forHTTPHeaderField: "Authorization"
             )
-            req.timeoutInterval = 10
+            // CRITICAL for iOS URLSessionWebSocketTask: never use short timeoutInterval (10s kills active sockets!)
+            req.timeoutInterval = 86_400
 
             let cfg = URLSessionConfiguration.default
             cfg.waitsForConnectivity = false
+            cfg.timeoutIntervalForRequest = 86_400
+            cfg.timeoutIntervalForResource = 86_400
             let opQueue = OperationQueue()
             opQueue.underlyingQueue = self.queue
             opQueue.maxConcurrentOperationCount = 1

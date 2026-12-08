@@ -206,9 +206,19 @@ final class LectureViewModel: ObservableObject {
                         }
                     }
                 } else {
-                    // Only apply local offline draft if Gemini hasn't already translated the latest revision
-                    if !interimOriginal.isEmpty && interimGeminiAppliedRevision < interimRevision {
-                        interimTranslation = translated
+                    // Dual-engine racing:
+                    // - When instantLocalPreview is ON: Apple 0.05s immediately paints every new word
+                    //   whenever DeepSeek hasn't caught up to the latest revision yet (and never shortens text).
+                    // - When OFF: Apple only fills the initial empty preview before AI arrives.
+                    if !interimOriginal.isEmpty {
+                        if settings.instantLocalPreview {
+                            if interimGeminiAppliedRevision < interimRevision &&
+                                (interimTranslation.isEmpty || translated.count >= max(1, interimTranslation.count - 2)) {
+                                interimTranslation = translated
+                            }
+                        } else if interimGeminiAppliedRevision == 0 {
+                            interimTranslation = translated
+                        }
                     }
                 }
             }
@@ -263,7 +273,13 @@ final class LectureViewModel: ObservableObject {
         }
         let items = activeGlossary?.items ?? []
         let dir = activeSession.direction
-        let prevCtx = activeSession.segments.suffix(3).dropLast().map(\.original).joined(separator: " ")
+        let existingDraftLen: Int = {
+            if let seg = activeSession.segments.first(where: { $0.id == segmentId }),
+               seg.translation != "…" {
+                return seg.translation.count
+            }
+            return 0
+        }()
 
         do {
             let finalPolished = try await GeminiService.streamTranslate(
@@ -272,10 +288,11 @@ final class LectureViewModel: ObservableObject {
                 original: original,
                 direction: dir,
                 glossary: items,
-                recentContext: prevCtx,
+                recentContext: "",
                 provider: provider,
                 baseUrl: baseUrl
             ) { [weak self] partial in
+                guard existingDraftLen == 0 || partial.count >= max(1, existingDraftLen - 2) else { return }
                 self?.updateSegment(segmentId, persist: false) { seg in
                     seg.translation = partial
                     seg.isAiPolished = true
@@ -327,29 +344,39 @@ final class LectureViewModel: ObservableObject {
         let baseUrl = settings.deepseekBaseUrl
         let dir = activeSession.direction
         let items = activeGlossary?.items ?? []
-        let prevCtx = activeSession.segments.suffix(1).map(\.original).joined(separator: " ")
+        let existingLen = interimTranslation.count
 
         interimGeminiTask = Task { [weak self] in
             guard let self else { return }
             do {
-                _ = try await GeminiService.streamTranslate(
+                let completed = try await GeminiService.streamTranslate(
                     apiKey: key,
                     model: model,
                     original: text,
                     direction: dir,
                     glossary: items,
-                    recentContext: prevCtx,
+                    recentContext: "",
                     fastPreview: true,
                     provider: provider,
                     baseUrl: baseUrl
                 ) { [weak self] partial in
                     guard let self else { return }
-                    // Allow newer or equal revisions to paint immediately without dropping tokens while Deepgram keeps typing!
                     guard self.activeUtteranceId == utteranceId,
                           revision >= self.interimGeminiAppliedRevision,
                           !self.interimOriginal.isEmpty else { return }
+                    // Anti-flicker guard: never collapse an already-visible sentence back to 1-2 chars
+                    // while the next streaming pass is still catching up!
+                    if existingLen == 0 || partial.count >= max(1, existingLen - 2) {
+                        self.interimGeminiAppliedRevision = revision
+                        self.interimTranslation = partial
+                    }
+                }
+                if !completed.isEmpty,
+                   self.activeUtteranceId == utteranceId,
+                   revision >= self.interimGeminiAppliedRevision,
+                   !self.interimOriginal.isEmpty {
                     self.interimGeminiAppliedRevision = revision
-                    self.interimTranslation = partial
+                    self.interimTranslation = completed
                 }
             } catch {
                 // Silent fallback: keep local offline translation cleanly if AI is busy or offline
@@ -390,7 +417,8 @@ final class LectureViewModel: ObservableObject {
             self.interimRevision += 1
             self.interimOriginal = text
 
-            // 2. Immediately wake Gemini real-time streaming translation on interim text
+            // 2. Simultaneously launch DeepSeek/Gemini real-time streaming translation (0ms wait!)
+            //    while Apple's 0.05s local engine paints the instant word-by-word preview in parallel.
             if let uid = self.activeUtteranceId {
                 self.scheduleRealtimeGeminiInterim(text: text, utteranceId: uid, revision: self.interimRevision)
             }

@@ -47,14 +47,15 @@ final class LectureViewModel: ObservableObject {
     private var wakeContinuation: AsyncStream<Void>.Continuation?
     private var isTranslationLoopActive = false
 
-    // Route A: Non-blocking Deepgram -> Real-time Gemini Interim & Final Pipeline
+    // Route A: Non-blocking Turbo Deepgram -> Real-time AI Interim & Final Pipeline
     private var activeUtteranceId: UUID? = nil
     private var activeUtteranceStartSec: Int? = nil
     private var interimRevision: Int = 0
     private var interimGeminiAppliedRevision: Int = 0
     private var interimGeminiTask: Task<Void, Never>? = nil
-    private var interimThrottleTimer: Timer? = nil
-    private var lastInterimGeminiAt: Date = .distantPast
+    private var isInterimAiInFlight: Bool = false
+    private var lastInterimAiStartedAt: Date = .distantPast
+    private var lastSentInterimText: String = ""
     private var latestInterimTextForGemini: String = ""
 
     private let sessionsKey = "italsync_native_sessions_v1"
@@ -205,8 +206,8 @@ final class LectureViewModel: ObservableObject {
                         }
                     }
                 } else {
-                    // Only apply local offline draft if Gemini hasn't already translated the latest revision
-                    if !interimOriginal.isEmpty && interimGeminiAppliedRevision < interimRevision {
+                    // Only use local offline draft for the initial instant preview (before AI has painted this utterance)
+                    if !interimOriginal.isEmpty && interimGeminiAppliedRevision == 0 {
                         interimTranslation = translated
                     }
                 }
@@ -262,7 +263,13 @@ final class LectureViewModel: ObservableObject {
         }
         let items = activeGlossary?.items ?? []
         let dir = activeSession.direction
-        let prevCtx = activeSession.segments.suffix(3).dropLast().map(\.original).joined(separator: " ")
+        let existingDraftLen: Int = {
+            if let seg = activeSession.segments.first(where: { $0.id == segmentId }),
+               seg.translation != "…" {
+                return seg.translation.count
+            }
+            return 0
+        }()
 
         do {
             let finalPolished = try await GeminiService.streamTranslate(
@@ -271,10 +278,11 @@ final class LectureViewModel: ObservableObject {
                 original: original,
                 direction: dir,
                 glossary: items,
-                recentContext: prevCtx,
+                recentContext: "",
                 provider: provider,
                 baseUrl: baseUrl
             ) { [weak self] partial in
+                guard existingDraftLen == 0 || partial.count >= max(1, existingDraftLen - 2) else { return }
                 self?.updateSegment(segmentId, persist: false) { seg in
                     seg.translation = partial
                     seg.isAiPolished = true
@@ -295,31 +303,21 @@ final class LectureViewModel: ObservableObject {
 
     private func scheduleRealtimeGeminiInterim(text: String, utteranceId: UUID, revision: Int) {
         let key = settings.activeAiKey
-        guard settings.aiAutoPolish, !key.isEmpty, text.count >= 4 else { return }
+        guard settings.aiAutoPolish, !key.isEmpty, text.count >= 2 else { return }
 
         latestInterimTextForGemini = text
-        let elapsed = Date().timeIntervalSince(lastInterimGeminiAt)
-        let minInterval: TimeInterval = 0.30
+        if text == lastSentInterimText { return }
 
-        if elapsed >= minInterval {
-            interimThrottleTimer?.invalidate()
-            interimThrottleTimer = nil
+        // Turbo non-starving pipeline:
+        // - If no AI interim call is running -> launch IMMEDIATELY (0ms wait!)
+        // - If one is running -> let it finish painting live Chinese tokens; it will immediately chain the newest text on exit.
+        // - Safety valve: if an in-flight call has been stuck > 1.2s, cancel and restart with newest text.
+        if !isInterimAiInFlight {
             launchGeminiInterimTask(text: text, utteranceId: utteranceId, revision: revision)
-        } else if interimThrottleTimer == nil {
-            let wait = max(0.1, minInterval - elapsed)
-            interimThrottleTimer = Timer.scheduledTimer(withTimeInterval: wait, repeats: false) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.interimThrottleTimer = nil
-                    guard let curUid = self.activeUtteranceId,
-                          !self.latestInterimTextForGemini.isEmpty else { return }
-                    self.launchGeminiInterimTask(
-                        text: self.latestInterimTextForGemini,
-                        utteranceId: curUid,
-                        revision: self.interimRevision
-                    )
-                }
-            }
+        } else if Date().timeIntervalSince(lastInterimAiStartedAt) > 1.2 {
+            interimGeminiTask?.cancel()
+            isInterimAiInFlight = false
+            launchGeminiInterimTask(text: text, utteranceId: utteranceId, revision: revision)
         }
     }
 
@@ -327,41 +325,63 @@ final class LectureViewModel: ObservableObject {
         let key = settings.activeAiKey
         guard !key.isEmpty else { return }
 
-        // Cancel any stale in-flight interim request so Deepgram corrections always win
-        interimGeminiTask?.cancel()
-        lastInterimGeminiAt = Date()
+        isInterimAiInFlight = true
+        lastInterimAiStartedAt = Date()
+        lastSentInterimText = text
 
         let provider = settings.aiProvider
         let model = settings.activeAiModel
         let baseUrl = settings.deepseekBaseUrl
         let dir = activeSession.direction
         let items = activeGlossary?.items ?? []
-        let prevCtx = activeSession.segments.suffix(2).map(\.original).joined(separator: " ")
+        let existingLen = interimTranslation.count
 
         interimGeminiTask = Task { [weak self] in
             guard let self else { return }
             do {
-                _ = try await GeminiService.streamTranslate(
+                let completed = try await GeminiService.streamTranslate(
                     apiKey: key,
                     model: model,
                     original: text,
                     direction: dir,
                     glossary: items,
-                    recentContext: prevCtx,
+                    recentContext: "",
                     fastPreview: true,
                     provider: provider,
                     baseUrl: baseUrl
                 ) { [weak self] partial in
                     guard let self else { return }
-                    // Strictly verify utteranceId & revision so late stale responses never overwrite newer text!
                     guard self.activeUtteranceId == utteranceId,
-                          self.interimRevision == revision,
+                          revision >= self.interimGeminiAppliedRevision,
                           !self.interimOriginal.isEmpty else { return }
+                    // Anti-flicker guard: never collapse an already-visible sentence back to 1-2 chars
+                    // while the next streaming pass is still catching up!
+                    if existingLen == 0 || partial.count >= max(1, existingLen - 2) {
+                        self.interimGeminiAppliedRevision = revision
+                        self.interimTranslation = partial
+                    }
+                }
+                if !completed.isEmpty,
+                   self.activeUtteranceId == utteranceId,
+                   revision >= self.interimGeminiAppliedRevision,
+                   !self.interimOriginal.isEmpty {
                     self.interimGeminiAppliedRevision = revision
-                    self.interimTranslation = partial
+                    self.interimTranslation = completed
                 }
             } catch {
-                // Silent fallback: keep local offline translation cleanly if Gemini is busy or offline
+                // Silent fallback: keep local offline translation cleanly if AI is busy or offline
+            }
+
+            // Immediately chain the latest Italian text if Deepgram updated while we were streaming (0ms gap!)
+            self.isInterimAiInFlight = false
+            if self.activeUtteranceId == utteranceId,
+               !self.latestInterimTextForGemini.isEmpty,
+               self.latestInterimTextForGemini != self.lastSentInterimText {
+                self.launchGeminiInterimTask(
+                    text: self.latestInterimTextForGemini,
+                    utteranceId: utteranceId,
+                    revision: self.interimRevision
+                )
             }
         }
     }
@@ -399,11 +419,11 @@ final class LectureViewModel: ObservableObject {
         hybridSpeech.onFinal = { [weak self] finalText in
             guard let self else { return }
 
-            // Cancel any in-flight interim Gemini task for this utterance
-            self.interimThrottleTimer?.invalidate()
-            self.interimThrottleTimer = nil
+            // Cancel any in-flight interim AI task for this utterance
             self.interimGeminiTask?.cancel()
             self.interimGeminiTask = nil
+            self.isInterimAiInFlight = false
+            self.lastSentInterimText = ""
             self.latestInterimTextForGemini = ""
 
             let utteranceId = self.activeUtteranceId ?? UUID()
@@ -493,10 +513,10 @@ final class LectureViewModel: ObservableObject {
         guard isRecording else { return }
         timer?.invalidate()
         timer = nil
-        interimThrottleTimer?.invalidate()
-        interimThrottleTimer = nil
         interimGeminiTask?.cancel()
         interimGeminiTask = nil
+        isInterimAiInFlight = false
+        lastSentInterimText = ""
         latestInterimTextForGemini = ""
         activeUtteranceId = nil
         activeUtteranceStartSec = nil

@@ -74,10 +74,9 @@ enum GeminiService {
             let glossHint = matchedGloss.isEmpty
                 ? ""
                 : " 词表:" + matchedGloss.map { "\($0.italian)=\($0.chinese)" }.joined(separator: ";")
-            let shortCtx = recentContext.isEmpty ? "" : " 上句:\(String(recentContext.suffix(55)))"
             sysPrompt = direction == .zhToIt
-                ? "中译意，只输出意大利语，禁止解释。\(glossHint)\(shortCtx)"
-                : "意译中，自然流畅，半句直译，只输出纯简体中文，禁止思考或解释。\(glossHint)\(shortCtx)"
+                ? "中译意，只输出意大利语，禁止解释。\(glossHint)"
+                : "意译中，自然流畅，半句直译，只输出纯简体中文，禁止思考或解释。\(glossHint)"
         } else {
             sysPrompt = buildLivePrompt(direction: direction, glossary: glossary, recentContext: recentContext)
         }
@@ -461,7 +460,13 @@ enum GeminiService {
                 s = String(s.dropLast(3))
             }
         }
-        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+        s = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let firstBrace = s.firstIndex(of: "{"),
+           let lastBrace = s.lastIndex(of: "}"),
+           firstBrace <= lastBrace {
+            return String(s[firstBrace...lastBrace])
+        }
+        return s
     }
 
     private static func requestDeepSeekText(
@@ -502,8 +507,10 @@ enum GeminiService {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer \(apiKey.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        req.timeoutInterval = maxTokens > 500 ? 60 : 15
 
-        let (data, resp) = try await fastAISession.data(for: req)
+        let sessionToUse = maxTokens > 500 ? URLSession.shared : fastAISession
+        let (data, resp) = try await sessionToUse.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if code == 400 && thinkingModeAttempt < 3 {
             return try await requestDeepSeekText(
@@ -515,6 +522,18 @@ enum GeminiService {
                 maxTokens: maxTokens,
                 jsonMode: jsonMode,
                 thinkingModeAttempt: thinkingModeAttempt + 1
+            )
+        }
+        if code == 400 && jsonMode {
+            return try await requestDeepSeekText(
+                apiKey: apiKey,
+                model: model,
+                baseUrl: baseUrl,
+                messages: messages,
+                temperature: temperature,
+                maxTokens: maxTokens,
+                jsonMode: false,
+                thinkingModeAttempt: thinkingModeAttempt
             )
         }
         guard (200...299).contains(code) else {

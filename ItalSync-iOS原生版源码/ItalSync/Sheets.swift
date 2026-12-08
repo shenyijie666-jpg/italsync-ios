@@ -19,9 +19,9 @@ struct SettingsSheetView: View {
     ]
 
     private let deepseekModels = [
-        "deepseek-v4.1-flash",
-        "deepseek-v4-pro",
         "deepseek-chat",
+        "glm-5.3-flash",
+        "deepseek-v4.1-flash",
         "deepseek-reasoner"
     ]
 

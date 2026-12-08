@@ -9,7 +9,7 @@ struct LiveTranscriptView: View {
     @State private var onlyBookmarked = false
     @State private var renamingSpeakerId: Int? = nil
     @State private var speakerNameDraft = ""
-    @State private var isAtBottom = true
+    @State private var autoFollow = true
 
     private let speakerColors: [Color] = [.blue, .green, .purple, .orange, .pink]
 
@@ -131,7 +131,7 @@ struct LiveTranscriptView: View {
                                         .foregroundStyle(Color.blue.opacity(0.85))
                                     Text("点击下方蓝色按钮开始实时同传")
                                         .font(.headline)
-                                    Text("Deepgram 云端识别 + Gemini AI 实时流式精翻与课堂笔记")
+                                    Text("Deepgram 云端识别 + 极速预览 + Gemini AI 语境精翻")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                         .multilineTextAlignment(.center)
@@ -151,7 +151,7 @@ struct LiveTranscriptView: View {
                                             Circle()
                                                 .fill(Color.blue)
                                                 .frame(width: 7, height: 7)
-                                            Text(vm.settings.aiAutoPolish && !vm.settings.geminiApiKey.isEmpty ? "AI 实时直译中…" : "实时离线同传中…")
+                                            Text("实时转录中…")
                                                 .font(.caption.bold())
                                                 .foregroundStyle(Color.blue)
                                         }
@@ -181,45 +181,54 @@ struct LiveTranscriptView: View {
                             }
 
                             Color.clear
-                                .frame(height: 24)
+                                .frame(height: 20)
                                 .id("BOTTOM_ANCHOR")
-                                .onAppear { isAtBottom = true }
-                                .onDisappear { isAtBottom = false }
+                                .onAppear {
+                                    autoFollow = true
+                                }
                         }
                     }
+                    // 只有用户手指真正往下拉（向上翻看历史）时才暂停自动跟随
+                    .simultaneousGesture(
+                        DragGesture().onChanged { value in
+                            if value.translation.height > 15 {
+                                autoFollow = false
+                            }
+                        }
+                    )
                     .onAppear {
-                        isAtBottom = true
+                        autoFollow = true
                         scrollToBottom(proxy: proxy, animated: false)
                     }
                     .onChange(of: vm.activeSessionId) { _, _ in
-                        isAtBottom = true
+                        autoFollow = true
                         scrollToBottom(proxy: proxy, animated: false)
                     }
                     .onChange(of: vm.activeSession.segments.count) { _, _ in
-                        if isAtBottom {
-                            proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
+                        if autoFollow {
+                            scrollToBottom(proxy: proxy, animated: false)
                         }
                     }
                     .onChange(of: vm.activeSession.segments.last?.translation) { _, _ in
-                        if isAtBottom {
+                        if autoFollow {
                             proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
                         }
                     }
                     .onChange(of: vm.interimOriginal) { _, _ in
-                        if isAtBottom {
+                        if autoFollow {
                             proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
                         }
                     }
                     .onChange(of: vm.interimTranslation) { _, _ in
-                        if isAtBottom {
+                        if autoFollow {
                             proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
                         }
                     }
 
-                    // 悬浮「回到最新」按钮：向上翻看历史时自动出现，点击立刻滚回底部
-                    if !isAtBottom && !visibleSegments.isEmpty {
+                    // 悬浮「回到最新」按钮：只有手动向上翻看历史时才出现
+                    if !autoFollow && !visibleSegments.isEmpty {
                         Button {
-                            isAtBottom = true
+                            autoFollow = true
                             scrollToBottom(proxy: proxy, animated: true)
                         } label: {
                             HStack(spacing: 5) {
@@ -240,7 +249,7 @@ struct LiveTranscriptView: View {
                         .transition(.scale.combined(with: .opacity))
                     }
                 }
-                .animation(.easeInOut(duration: 0.2), value: isAtBottom)
+                .animation(.easeInOut(duration: 0.2), value: autoFollow)
             }
 
             // Dedicated Non-Overlapping LecSync Bottom Recording Bar
@@ -312,9 +321,9 @@ struct LiveTranscriptView: View {
     }
 
     private func scrollToBottom(proxy: ScrollViewProxy, animated: Bool) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
             if animated {
-                withAnimation(.easeOut(duration: 0.25)) {
+                withAnimation(.easeOut(duration: 0.22)) {
                     proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
                 }
             } else {

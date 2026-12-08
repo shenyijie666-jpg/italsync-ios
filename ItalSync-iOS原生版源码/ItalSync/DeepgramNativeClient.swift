@@ -250,4 +250,13 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             ws.sendPing { err in
                 ws.cancel(with: .normalClosure, reason: nil)
-                sess
+                sess.invalidateAndCancel()
+                if let err {
+                    cont.resume(throwing: err)
+                } else {
+                    cont.resume(returning: ())
+                }
+            }
+        }
+    }
+}

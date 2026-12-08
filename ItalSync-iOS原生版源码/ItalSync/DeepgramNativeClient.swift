@@ -1,9 +1,8 @@
 import Foundation
 
 /// Thread-safe, low-latency native iOS WebSocket client for Deepgram Nova-2:
-/// - Serializes all state & sends on a single DispatchQueue (zero data races)
-/// - Batches 16kHz PCM16 into ~75ms frames (2400 bytes) for LecSync-grade instant captioning
-/// - Smart punctuation-aware segmentation
+/// - Batches 16kHz PCM16 into ~75ms frames (2400 bytes) for instant live captions
+/// - LecSync-style turn-based segmentation (diarize + natural pause + logical sentence grouping)
 final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
     private let queue = DispatchQueue(label: "italsync.deepgram.serial")
     private var task: URLSessionWebSocketTask?
@@ -13,6 +12,7 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
     private var isSending = false
     private var pendingAudio = Data()
     private var accumulatedFinal = ""
+    private var lastSpeaker: Int? = nil
 
     var onConnected: (() -> Void)?
     var onInterim: ((String) -> Void)?
@@ -37,8 +37,9 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
                 URLQueryItem(name: "interim_results", value: "true"),
                 URLQueryItem(name: "punctuate", value: "true"),
                 URLQueryItem(name: "smart_format", value: "true"),
-                URLQueryItem(name: "endpointing", value: "600"),
-                URLQueryItem(name: "utterance_end_ms", value: "1000")
+                URLQueryItem(name: "diarize", value: "true"),
+                URLQueryItem(name: "endpointing", value: "800"),
+                URLQueryItem(name: "utterance_end_ms", value: "1200")
             ]
 
             guard let url = comps.url else {
@@ -75,6 +76,7 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
         self.isConnected = true
         self.pendingAudio.removeAll(keepingCapacity: true)
         self.isSending = false
+        self.lastSpeaker = nil
         self.startKeepAliveLocked()
         self.receiveLoopLocked(wsTask: webSocketTask)
         DispatchQueue.main.async {
@@ -107,7 +109,6 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
 
     private func drainSendQueueLocked() {
         guard isConnected, !isSending, let wsTask = task else { return }
-        // ~75ms at 16kHz 16-bit mono for ultra-low latency
         guard pendingAudio.count >= 2400 else { return }
 
         let chunk = pendingAudio
@@ -173,11 +174,22 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
         guard type == "Results",
               let channel = obj["channel"] as? [String: Any],
               let alts = channel["alternatives"] as? [[String: Any]],
-              let transcript = (alts.first?["transcript"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let firstAlt = alts.first,
+              let transcript = (firstAlt["transcript"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !transcript.isEmpty else { return }
 
         let isFinal = (obj["is_final"] as? Bool) ?? false
         let speechFinal = (obj["speech_final"] as? Bool) ?? false
+
+        // 检测是否换人说话：若换人则立刻把前一个人的完整发言上墙
+        let words = firstAlt["words"] as? [[String: Any]]
+        let currentSpeaker = words?.first?["speaker"] as? Int
+        if isFinal, let curSpk = currentSpeaker, let prevSpk = lastSpeaker, curSpk != prevSpk, !accumulatedFinal.isEmpty {
+            flushAccumulatedLocked()
+        }
+        if let curSpk = currentSpeaker {
+            lastSpeaker = curSpk
+        }
 
         if isFinal {
             accumulatedFinal = accumulatedFinal.isEmpty ? transcript : "\(accumulatedFinal) \(transcript)"
@@ -188,12 +200,9 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
                 accumulatedFinal.hasSuffix("。") ||
                 accumulatedFinal.hasSuffix("？") ||
                 accumulatedFinal.hasSuffix("！")
-            let endsWithClausePunct =
-                accumulatedFinal.hasSuffix(",") ||
-                accumulatedFinal.hasSuffix(";") ||
-                accumulatedFinal.hasSuffix("，")
 
-            if endsWithSentencePunct || speechFinal || (endsWithClausePunct && accumulatedFinal.count >= 90) || accumulatedFinal.count >= 160 {
+            // 模仿 LecSync：停顿结束、或攒够一段完整逻辑（>=70字且有句号）、或超长兜底（>=220字）再上墙
+            if speechFinal || (endsWithSentencePunct && accumulatedFinal.count >= 70) || accumulatedFinal.count >= 220 {
                 flushAccumulatedLocked()
             } else {
                 let preview = accumulatedFinal
@@ -222,6 +231,7 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
         let wasConnected = isConnected
         isConnected = false
         isSending = false
+        lastSpeaker = nil
         pendingAudio.removeAll(keepingCapacity: false)
         keepAliveSource?.cancel()
         keepAliveSource = nil

@@ -3,6 +3,7 @@ import Foundation
 import Speech
 
 /// Native Apple On-Device Speech Recognition Engine (0.1s latency, $0 cost, 2-hour nonstop lecture safe)
+/// Upgraded with smart punctuation-aware segmentation (LecSync style)
 final class NativeSpeechEngine {
     private let audioEngine = AVAudioEngine()
     private var speechRecognizer: SFSpeechRecognizer?
@@ -143,16 +144,35 @@ final class NativeSpeechEngine {
                 if !words.isEmpty {
                     self.latestWords = words
                     let startIdx = self.resolveStartIndex(words: words)
+                    guard startIdx < words.count else { return }
                     let activeWords = Array(words[startIdx...])
                     let activeText = activeWords.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
 
                     if !activeText.isEmpty {
-                        if result.isFinal || activeWords.count >= 22 {
+                        if result.isFinal {
                             self.commitCurrentSlice()
-                        } else {
-                            DispatchQueue.main.async {
-                                self.onInterim?(activeText)
+                        } else if activeWords.count >= 4 && Self.endsWithSentencePunct(activeText) {
+                            self.commitCurrentSlice()
+                        } else if activeWords.count >= 16 && Self.endsWithClausePunct(activeText) {
+                            self.commitCurrentSlice()
+                        } else if activeWords.count >= 26 {
+                            // 往前寻找最近的标点符号切分，保留后面的半句给下一条
+                            if let cutOffset = Self.findLastPunctuationIndex(in: activeWords, minIndex: 8) {
+                                let cutEnd = startIdx + cutOffset + 1
+                                self.commitSlice(upTo: cutEnd)
+                                let tail = Array(words[cutEnd...]).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !tail.isEmpty {
+                                    DispatchQueue.main.async { self.onInterim?(tail) }
+                                    self.armPauseCommit()
+                                }
+                            } else if activeWords.count >= 36 {
+                                self.commitCurrentSlice()
+                            } else {
+                                DispatchQueue.main.async { self.onInterim?(activeText) }
+                                self.armPauseCommit()
                             }
+                        } else {
+                            DispatchQueue.main.async { self.onInterim?(activeText) }
                             self.armPauseCommit()
                         }
                     }
@@ -168,6 +188,26 @@ final class NativeSpeechEngine {
                 }
             }
         }
+    }
+
+    private static func endsWithSentencePunct(_ text: String) -> Bool {
+        text.hasSuffix(".") || text.hasSuffix("?") || text.hasSuffix("!") ||
+        text.hasSuffix("。") || text.hasSuffix("？") || text.hasSuffix("！")
+    }
+
+    private static func endsWithClausePunct(_ text: String) -> Bool {
+        text.hasSuffix(",") || text.hasSuffix(";") || text.hasSuffix(":") || text.hasSuffix("，")
+    }
+
+    private static func findLastPunctuationIndex(in words: [String], minIndex: Int) -> Int? {
+        guard words.count > minIndex else { return nil }
+        for i in stride(from: words.count - 1, through: minIndex, by: -1) {
+            let w = words[i]
+            if endsWithSentencePunct(w) || endsWithClausePunct(w) {
+                return i
+            }
+        }
+        return nil
     }
 
     private func resolveStartIndex(words: [String]) -> Int {
@@ -202,15 +242,21 @@ final class NativeSpeechEngine {
     }
 
     private func commitCurrentSlice() {
+        commitSlice(upTo: latestWords.count)
+    }
+
+    private func commitSlice(upTo endIdx: Int) {
         pauseTimer?.invalidate()
         guard !latestWords.isEmpty else { return }
         let startIdx = resolveStartIndex(words: latestWords)
-        guard startIdx < latestWords.count else { return }
-        let sliceText = latestWords[startIdx...].joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeEnd = min(endIdx, latestWords.count)
+        guard startIdx < safeEnd else { return }
+        let sliceText = latestWords[startIdx..<safeEnd].joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !sliceText.isEmpty else { return }
 
-        committedWordCount = latestWords.count
-        anchorWords = Array(latestWords.suffix(4)).map { $0.lowercased() }
+        committedWordCount = safeEnd
+        let anchorStart = max(0, safeEnd - 4)
+        anchorWords = Array(latestWords[anchorStart..<safeEnd]).map { $0.lowercased() }
 
         DispatchQueue.main.async {
             self.onFinal?(sliceText)

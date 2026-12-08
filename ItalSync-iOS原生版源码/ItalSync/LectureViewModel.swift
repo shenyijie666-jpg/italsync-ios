@@ -299,7 +299,7 @@ final class LectureViewModel: ObservableObject {
 
         latestInterimTextForGemini = text
         let elapsed = Date().timeIntervalSince(lastInterimGeminiAt)
-        let minInterval: TimeInterval = 0.45
+        let minInterval: TimeInterval = 0.30
 
         if elapsed >= minInterval {
             interimThrottleTimer?.invalidate()

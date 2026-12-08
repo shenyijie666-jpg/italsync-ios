@@ -64,8 +64,8 @@ enum GeminiService {
                 : " 术语参考：" + glossary.prefix(15).map { "\($0.italian)=\($0.chinese)" }.joined(separator: "; ") + "。"
             let ctxHint = recentContext.isEmpty ? "" : " 前文语境（不要重复翻译）：\(recentContext)。"
             sysPrompt = direction == .zhToIt
-                ? "把这段实时中文语音片段直接翻译成自然意大利语，只输出译文，不要解释。\(glossHint)\(ctxHint)"
-                : "把这段意大利语实时语音片段直接翻译成自然简体中文，结合前文语境顺畅表达，若是半句话直接译出对应半句，只输出纯译文，不要解释或引号。\(glossHint)\(ctxHint)"
+                ? "直接把这段中文语音片段口译成自然意大利语。禁止任何思考过程、分析或解释，只输出纯译文。\(glossHint)\(ctxHint)"
+                : "直接把这段意大利语语音片段口译成自然简体中文，结合前文语境顺畅表达，若是半句话直接译出对应半句。禁止输出任何思考过程、分析、英文注释或引号，只输出纯中文译文。\(glossHint)\(ctxHint)"
         } else {
             sysPrompt = buildLivePrompt(direction: direction, glossary: glossary, recentContext: recentContext)
         }
@@ -130,6 +130,20 @@ enum GeminiService {
         return full.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private static func stripThinkingTags(_ text: String) -> String {
+        var result = text
+        while let startRange = result.range(of: "<think>") {
+            if let endRange = result.range(of: "</think>", range: startRange.upperBound..<result.endIndex) {
+                result.removeSubrange(startRange.lowerBound..<endRange.upperBound)
+            } else {
+                // Still inside an unclosed <think> block during streaming -> hide it
+                result.removeSubrange(startRange.lowerBound..<result.endIndex)
+                break
+            }
+        }
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private static func streamDeepSeek(
         apiKey: String,
         model: String,
@@ -137,13 +151,14 @@ enum GeminiService {
         systemPrompt: String,
         userText: String,
         maxTokens: Int,
+        disableThinking: Bool = true,
         onToken: @escaping @MainActor (String) -> Void
     ) async throws -> String {
         guard let url = resolveChatCompletionsURL(baseUrl) else {
             throw NSError(domain: "DeepSeek", code: -1, userInfo: [NSLocalizedDescriptionKey: "无效接口地址"])
         }
 
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "model": model,
             "stream": true,
             "temperature": 0.15,
@@ -153,6 +168,10 @@ enum GeminiService {
                 ["role": "user", "content": userText]
             ]
         ]
+        if disableThinking {
+            body["enable_thinking"] = false
+            body["thinking"] = ["type": "disabled"]
+        }
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -163,6 +182,18 @@ enum GeminiService {
 
         let (bytes, response) = try await URLSession.shared.bytes(for: req)
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if code == 400 && disableThinking {
+            return try await streamDeepSeek(
+                apiKey: apiKey,
+                model: model,
+                baseUrl: baseUrl,
+                systemPrompt: systemPrompt,
+                userText: userText,
+                maxTokens: maxTokens,
+                disableThinking: false,
+                onToken: onToken
+            )
+        }
         guard (200...299).contains(code) else {
             throw NSError(domain: "DeepSeek", code: code, userInfo: [NSLocalizedDescriptionKey: "DeepSeek 流式翻译错误 (\(code))"])
         }
@@ -182,12 +213,12 @@ enum GeminiService {
                   !delta.isEmpty else { continue }
 
             full += delta
-            let snapshot = full.trimmingCharacters(in: .whitespacesAndNewlines)
+            let snapshot = stripThinkingTags(full)
             if !snapshot.isEmpty {
                 await onToken(snapshot)
             }
         }
-        return full.trimmingCharacters(in: .whitespacesAndNewlines)
+        return stripThinkingTags(full)
     }
 
     private static func buildLivePrompt(
@@ -211,7 +242,7 @@ enum GeminiService {
         1. 贴合人的语气与停顿：准确传达说话人的口吻、情绪和自然停顿（例如 Eh 译作“嗯”，Quindi 译作“所以”，自我修正或强调停顿可用“——”自然过渡）。
         2. 按人类逻辑重组表达：自动揉顺口语中的卡顿、无意义重复和意大利语倒装语序，按地道中文的思维逻辑呈现，不要逐字死板直译。
         3. 若输入是不完整的半句话，请顺着语境直接译出对应半句，绝对不要输出任何报错、语法点评或解释。
-        4. 只翻译当前原文，绝对不要重复翻译【前文参考】里的内容；只输出纯译文，不加引号或前缀。\(glossHint)\(ctxHint)
+        4. 只翻译当前原文，绝对不要重复翻译【前文参考】里的内容；绝对禁止输出任何思考过程、分析、英文注释、引号或前缀，只输出最终纯译文。\(glossHint)\(ctxHint)
         """
     }
 
@@ -428,7 +459,8 @@ enum GeminiService {
         messages: [[String: Any]],
         temperature: Double,
         maxTokens: Int,
-        jsonMode: Bool
+        jsonMode: Bool,
+        disableThinking: Bool = true
     ) async throws -> String {
         guard let url = resolveChatCompletionsURL(baseUrl) else {
             throw NSError(domain: "DeepSeek", code: -1, userInfo: [NSLocalizedDescriptionKey: "无效接口地址"])
@@ -441,6 +473,10 @@ enum GeminiService {
             "max_tokens": maxTokens,
             "stream": false
         ]
+        if disableThinking {
+            body["enable_thinking"] = false
+            body["thinking"] = ["type": "disabled"]
+        }
         if jsonMode {
             body["response_format"] = ["type": "json_object"]
         }
@@ -453,6 +489,18 @@ enum GeminiService {
 
         let (data, resp) = try await URLSession.shared.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        if code == 400 && disableThinking {
+            return try await requestDeepSeekText(
+                apiKey: apiKey,
+                model: model,
+                baseUrl: baseUrl,
+                messages: messages,
+                temperature: temperature,
+                maxTokens: maxTokens,
+                jsonMode: jsonMode,
+                disableThinking: false
+            )
+        }
         guard (200...299).contains(code) else {
             let errBody = String(data: data, encoding: .utf8) ?? ""
             throw NSError(domain: "DeepSeek", code: code, userInfo: [NSLocalizedDescriptionKey: "DeepSeek 错误 (\(code)): \(String(errBody.prefix(160)))"])
@@ -462,7 +510,7 @@ enum GeminiService {
            let choices = obj["choices"] as? [[String: Any]],
            let msg = choices.first?["message"] as? [String: Any],
            let text = msg["content"] as? String {
-            return text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return stripThinkingTags(text)
         }
         return ""
     }

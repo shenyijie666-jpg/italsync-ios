@@ -159,13 +159,16 @@ final class LectureViewModel: ObservableObject {
         for await _ in stream {
             if Task.isCancelled { break }
             while !Task.isCancelled {
-                let nextFinal: (UUID, String)? = pendingFinalJobs.isEmpty ? nil : pendingFinalJobs.removeFirst()
-                let nextInterim: String? = nextFinal == nil ? pendingInterimText : nil
-                if nextFinal == nil {
+                // 实时预览最高优先级：永远先翻译当前正在说的每个新词，不被后台定稿排队挡住！
+                let nextInterim: String? = pendingInterimText
+                if nextInterim != nil {
                     pendingInterimText = nil
                 }
+                let nextFinal: (UUID, String)? = (nextInterim == nil && !pendingFinalJobs.isEmpty)
+                    ? pendingFinalJobs.removeFirst()
+                    : nil
 
-                guard let textToTranslate = (nextFinal?.1 ?? nextInterim)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                guard let textToTranslate = (nextInterim ?? nextFinal?.1)?.trimmingCharacters(in: .whitespacesAndNewlines),
                       !textToTranslate.isEmpty else {
                     break
                 }

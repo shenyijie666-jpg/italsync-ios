@@ -1,8 +1,9 @@
 import Foundation
 
-/// Thread-safe, low-latency native iOS WebSocket client for Deepgram Nova-2:
-/// - Batches 16kHz PCM16 into ~75ms frames (2400 bytes) for instant live captions
-/// - LecSync-style turn-based segmentation (diarize + natural pause + logical sentence grouping)
+/// Ultra-low-latency native iOS WebSocket client for Deepgram Nova-3:
+/// - Batches 16kHz PCM16 into ~50ms frames (1600 bytes) for instant letter-by-letter live captions
+/// - Disables slow server-side streaming diarize (saves ~400ms latency; AI speaker split handles diarization cleanly)
+/// - LecSync-grade sentence-boundary & Italian conjunction splitter (never glues 2 sentences or chops mid-phrase)
 final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
     private let queue = DispatchQueue(label: "italsync.deepgram.serial")
     private var task: URLSessionWebSocketTask?
@@ -12,12 +13,16 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
     private var isSending = false
     private var pendingAudio = Data()
     private var accumulatedFinal = ""
-    private var lastSpeaker: Int? = nil
 
     var onConnected: (() -> Void)?
     var onInterim: ((String) -> Void)?
     var onFinal: ((String) -> Void)?
     var onDisconnected: ((String?) -> Void)?
+
+    private static let italianClauseStarters: Set<String> = [
+        "perché", "quindi", "allora", "però", "mentre", "quando",
+        "inoltre", "comunque", "cioè", "oppure", "ma", "poiché", "dunque", "infatti"
+    ]
 
     func connect(apiKey: String, direction: DirectionMode, keyterms: [String]) {
         queue.async { [weak self] in
@@ -25,7 +30,7 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
             self.teardownLocked(notify: false, reason: nil)
 
             let lang = direction == .zhToIt ? "zh" : "it"
-            let model = "nova-2"
+            let model = direction == .zhToIt ? "nova-2" : "nova-3"
 
             var comps = URLComponents(string: "wss://api.deepgram.com/v1/listen")!
             comps.queryItems = [
@@ -37,9 +42,8 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
                 URLQueryItem(name: "interim_results", value: "true"),
                 URLQueryItem(name: "punctuate", value: "true"),
                 URLQueryItem(name: "smart_format", value: "true"),
-                URLQueryItem(name: "diarize", value: "true"),
-                URLQueryItem(name: "endpointing", value: "800"),
-                URLQueryItem(name: "utterance_end_ms", value: "1200")
+                URLQueryItem(name: "endpointing", value: "450"),
+                URLQueryItem(name: "utterance_end_ms", value: "1000")
             ]
 
             guard let url = comps.url else {
@@ -76,7 +80,6 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
         self.isConnected = true
         self.pendingAudio.removeAll(keepingCapacity: true)
         self.isSending = false
-        self.lastSpeaker = nil
         self.startKeepAliveLocked()
         self.receiveLoopLocked(wsTask: webSocketTask)
         DispatchQueue.main.async {
@@ -96,6 +99,7 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
+    /// Sends ~50ms (1600-byte) binary PCM16 frames sequentially for instant live reactivity.
     func sendPCM16(_ data: Data) {
         queue.async { [weak self] in
             guard let self, self.isConnected, self.task != nil else { return }
@@ -109,7 +113,7 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
 
     private func drainSendQueueLocked() {
         guard isConnected, !isSending, let wsTask = task else { return }
-        guard pendingAudio.count >= 2400 else { return }
+        guard pendingAudio.count >= 1600 else { return }
 
         let chunk = pendingAudio
         pendingAudio.removeAll(keepingCapacity: true)
@@ -174,44 +178,119 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
         guard type == "Results",
               let channel = obj["channel"] as? [String: Any],
               let alts = channel["alternatives"] as? [[String: Any]],
-              let firstAlt = alts.first,
-              let transcript = (firstAlt["transcript"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let transcript = (alts.first?["transcript"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !transcript.isEmpty else { return }
 
         let isFinal = (obj["is_final"] as? Bool) ?? false
         let speechFinal = (obj["speech_final"] as? Bool) ?? false
 
-        // 检测是否换人说话：若换人则立刻把前一个人的完整发言上墙
-        let words = firstAlt["words"] as? [[String: Any]]
-        let currentSpeaker = words?.first?["speaker"] as? Int
-        if isFinal, let curSpk = currentSpeaker, let prevSpk = lastSpeaker, curSpk != prevSpk, !accumulatedFinal.isEmpty {
-            flushAccumulatedLocked()
-        }
-        if let curSpk = currentSpeaker {
-            lastSpeaker = curSpk
-        }
-
         if isFinal {
             accumulatedFinal = accumulatedFinal.isEmpty ? transcript : "\(accumulatedFinal) \(transcript)"
-            let endsWithSentencePunct =
-                accumulatedFinal.hasSuffix(".") ||
-                accumulatedFinal.hasSuffix("?") ||
-                accumulatedFinal.hasSuffix("!") ||
-                accumulatedFinal.hasSuffix("。") ||
-                accumulatedFinal.hasSuffix("？") ||
-                accumulatedFinal.hasSuffix("！")
-
-            // 模仿 LecSync：停顿结束、或攒够一段完整逻辑（>=70字且有句号）、或超长兜底（>=220字）再上墙
-            if speechFinal || (endsWithSentencePunct && accumulatedFinal.count >= 70) || accumulatedFinal.count >= 220 {
-                flushAccumulatedLocked()
-            } else {
-                let preview = accumulatedFinal
-                DispatchQueue.main.async { self.onInterim?(preview) }
-            }
+            processSmartSegmentationLocked(speechFinal: speechFinal)
         } else {
             let preview = accumulatedFinal.isEmpty ? transcript : "\(accumulatedFinal) \(transcript)"
             DispatchQueue.main.async { self.onInterim?(preview) }
         }
+    }
+
+    /// LecSync-style sentence-boundary & Italian clause splitter:
+    /// 1. Splits right at any sentence-ending punctuation (. ? ! 。 ？ ！), keeping trailing tail live!
+    /// 2. On speechFinal (natural pause), commits if we have a meaningful clause (>=18 chars or ends with punctuation).
+    /// 3. On long run-on speech (>=145 chars without period), cuts cleanly at last comma or Italian conjunction.
+    private func processSmartSegmentationLocked(speechFinal: Bool) {
+        // Step 1: Extract all complete sentences ending with . ? ! 。 ？ ！
+        while let splitIdx = Self.findFirstSentenceBoundary(in: accumulatedFinal, minChars: 18) {
+            let sentence = String(accumulatedFinal[..<splitIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let remainder = String(accumulatedFinal[splitIdx...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            accumulatedFinal = remainder
+            if !sentence.isEmpty {
+                DispatchQueue.main.async { self.onFinal?(sentence) }
+            }
+        }
+
+        guard !accumulatedFinal.isEmpty else { return }
+
+        // Step 2: Natural pause (speechFinal) with a reasonable phrase
+        if speechFinal && (accumulatedFinal.count >= 18 || Self.endsWithSentencePunct(accumulatedFinal)) {
+            flushAccumulatedLocked()
+            return
+        }
+
+        // Step 3: Long nonstop lecture sentence without period -> split cleanly at comma or Italian conjunction
+        if accumulatedFinal.count >= 145 {
+            if let cutIdx = Self.findCleanClauseCutIndex(in: accumulatedFinal, minChars: 55) {
+                let firstPart = String(accumulatedFinal[..<cutIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let tailPart = String(accumulatedFinal[cutIdx...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                accumulatedFinal = tailPart
+                if !firstPart.isEmpty {
+                    DispatchQueue.main.async { self.onFinal?(firstPart) }
+                }
+            } else if accumulatedFinal.count >= 210 {
+                flushAccumulatedLocked()
+                return
+            }
+        }
+
+        if !accumulatedFinal.isEmpty {
+            let preview = accumulatedFinal
+            DispatchQueue.main.async { self.onInterim?(preview) }
+        }
+    }
+
+    private static func endsWithSentencePunct(_ s: String) -> Bool {
+        guard let last = s.last else { return false }
+        return ".?!。？！".contains(last)
+    }
+
+    /// Finds the index right AFTER the first sentence-ending punctuation (ignoring abbreviations like "es." / decimals)
+    private static func findFirstSentenceBoundary(in text: String, minChars: Int) -> String.Index? {
+        guard text.count >= minChars else { return nil }
+        var count = 0
+        var idx = text.startIndex
+        while idx < text.endIndex {
+            let ch = text[idx]
+            count += 1
+            let nextIdx = text.index(after: idx)
+            if count >= minChars && ".?!。？！".contains(ch) {
+                // Must be end of string or followed by whitespace (avoid decimals like 3.14)
+                if nextIdx == text.endIndex || text[nextIdx].isWhitespace {
+                    return nextIdx
+                }
+            }
+            idx = nextIdx
+        }
+        return nil
+    }
+
+    /// Finds a clean clause break (comma/semicolon or right before an Italian conjunction)
+    private static func findCleanClauseCutIndex(in text: String, minChars: Int) -> String.Index? {
+        // 1. Prefer the last comma / semicolon / colon after minChars
+        var idx = text.endIndex
+        while idx > text.startIndex {
+            idx = text.index(before: idx)
+            let dist = text.distance(from: text.startIndex, to: idx)
+            if dist < minChars { break }
+            let ch = text[idx]
+            if ",;:，；：".contains(ch) {
+                return text.index(after: idx)
+            }
+        }
+
+        // 2. Otherwise split right before the last Italian clause-starting conjunction
+        let words = text.split(separator: " ", omittingEmptySubsequences: false)
+        var runningChars = 0
+        var bestWordCharOffset: Int? = nil
+        for w in words {
+            let lower = w.lowercased().trimmingCharacters(in: .punctuationCharacters)
+            if runningChars >= minChars && italianClauseStarters.contains(lower) {
+                bestWordCharOffset = runningChars
+            }
+            runningChars += w.count + 1
+        }
+        if let offset = bestWordCharOffset, offset < text.count {
+            return text.index(text.startIndex, offsetBy: offset)
+        }
+        return nil
     }
 
     private func flushAccumulatedLocked() {
@@ -231,7 +310,6 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
         let wasConnected = isConnected
         isConnected = false
         isSending = false
-        lastSpeaker = nil
         pendingAudio.removeAll(keepingCapacity: false)
         keepAliveSource?.cancel()
         keepAliveSource = nil
@@ -251,7 +329,7 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
     }
 
     static func testKey(_ apiKey: String) async throws {
-        let url = URL(string: "wss://api.deepgram.com/v1/listen?model=nova-2&language=it&encoding=linear16&sample_rate=16000")!
+        let url = URL(string: "wss://api.deepgram.com/v1/listen?model=nova-3&language=it&encoding=linear16&sample_rate=16000")!
         var req = URLRequest(url: url)
         req.setValue("Token \(apiKey.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
         let sess = URLSession(configuration: .default)

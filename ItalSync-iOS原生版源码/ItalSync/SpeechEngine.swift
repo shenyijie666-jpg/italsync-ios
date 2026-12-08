@@ -72,7 +72,7 @@ final class NativeSpeechEngine {
         let inputNode = audioEngine.inputNode
         let format = inputNode.outputFormat(forBus: 0)
         inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+        inputNode.installTap(onBus: 0, bufferSize: 512, format: format) { [weak self] buffer, _ in
             guard let self, self.isRunning else { return }
             self.recognitionRequest?.append(buffer)
 
@@ -151,21 +151,26 @@ final class NativeSpeechEngine {
                     if !activeText.isEmpty {
                         if result.isFinal {
                             self.commitCurrentSlice()
-                        } else if activeWords.count >= 4 && Self.endsWithSentencePunct(activeText) {
-                            self.commitCurrentSlice()
-                        } else if activeWords.count >= 16 && Self.endsWithClausePunct(activeText) {
-                            self.commitCurrentSlice()
-                        } else if activeWords.count >= 26 {
-                            // 往前寻找最近的标点符号切分，保留后面的半句给下一条
-                            if let cutOffset = Self.findLastPunctuationIndex(in: activeWords, minIndex: 8) {
-                                let cutEnd = startIdx + cutOffset + 1
+                        } else if let sentCut = Self.findFirstSentencePunctIndex(in: activeWords, minIndex: 3) {
+                            // 句中出现句号/问号/感叹号时，立刻在句号处精准切分，后面半句留给下一条实时续接！
+                            let cutEnd = startIdx + sentCut + 1
+                            self.commitSlice(upTo: cutEnd)
+                            let tail = Array(words[cutEnd...]).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !tail.isEmpty {
+                                DispatchQueue.main.async { self.onInterim?(tail) }
+                                self.armPauseCommit()
+                            }
+                        } else if activeWords.count >= 20 {
+                            // 超长无句号句：优先在逗号或意大利语从句连词处优雅断句
+                            if let cutOffset = Self.findLastClauseCutIndex(in: activeWords, minIndex: 8) {
+                                let cutEnd = startIdx + cutOffset
                                 self.commitSlice(upTo: cutEnd)
                                 let tail = Array(words[cutEnd...]).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
                                 if !tail.isEmpty {
                                     DispatchQueue.main.async { self.onInterim?(tail) }
                                     self.armPauseCommit()
                                 }
-                            } else if activeWords.count >= 36 {
+                            } else if activeWords.count >= 30 {
                                 self.commitCurrentSlice()
                             } else {
                                 DispatchQueue.main.async { self.onInterim?(activeText) }
@@ -199,11 +204,32 @@ final class NativeSpeechEngine {
         text.hasSuffix(",") || text.hasSuffix(";") || text.hasSuffix(":") || text.hasSuffix("，")
     }
 
-    private static func findLastPunctuationIndex(in words: [String], minIndex: Int) -> Int? {
+    private static let italianConjunctions: Set<String> = [
+        "perché", "quindi", "allora", "però", "mentre", "quando",
+        "inoltre", "comunque", "cioè", "oppure", "ma", "poiché", "dunque"
+    ]
+
+    private static func findFirstSentencePunctIndex(in words: [String], minIndex: Int) -> Int? {
+        guard words.count > minIndex else { return nil }
+        for i in minIndex..<words.count {
+            if endsWithSentencePunct(words[i]) {
+                return i
+            }
+        }
+        return nil
+    }
+
+    /// Returns exclusive end index (cut before conjunction, or right after comma/semicolon)
+    private static func findLastClauseCutIndex(in words: [String], minIndex: Int) -> Int? {
         guard words.count > minIndex else { return nil }
         for i in stride(from: words.count - 1, through: minIndex, by: -1) {
-            let w = words[i]
-            if endsWithSentencePunct(w) || endsWithClausePunct(w) {
+            if endsWithClausePunct(words[i]) {
+                return i + 1
+            }
+        }
+        for i in stride(from: words.count - 1, through: minIndex, by: -1) {
+            let lower = words[i].lowercased().trimmingCharacters(in: .punctuationCharacters)
+            if italianConjunctions.contains(lower) {
                 return i
             }
         }

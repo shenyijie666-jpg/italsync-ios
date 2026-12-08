@@ -6,7 +6,7 @@ struct ContentView: View {
     @Environment(\.horizontalSizeClass) private var hSizeClass
 
     @State private var showSplash = true
-    @State private var splashScale: CGFloat = 0.82
+    @State private var splashScale: CGFloat = 0.86
     @State private var splashOpacity: Double = 0.0
 
     @State private var showHome = false
@@ -19,6 +19,8 @@ struct ContentView: View {
     @State private var showRenameTitle = false
     @State private var titleDraft = ""
 
+    private let pageBg = Color(red: 0.955, green: 0.96, blue: 0.972)
+
     private var useSplitLayout: Bool {
         hSizeClass == .regular && ipadSplitEnabled
     }
@@ -30,10 +32,12 @@ struct ContentView: View {
                     HomeDashboardView(
                         onSelectSession: { id in
                             vm.selectSession(id)
+                            selectedTab = 0
                             showHome = false
                         },
                         onStartNew: { dir in
                             vm.createAndSelectSession(direction: dir)
+                            selectedTab = 0
                             showHome = false
                             vm.startRecording()
                         },
@@ -68,12 +72,12 @@ struct ContentView: View {
             }
         }
         .onAppear {
-            withAnimation(.spring(response: 0.55, dampingFraction: 0.72)) {
+            withAnimation(.spring(response: 0.55, dampingFraction: 0.78)) {
                 splashScale = 1.0
                 splashOpacity = 1.0
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.1) {
-                withAnimation(.easeOut(duration: 0.35)) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
+                withAnimation(.easeOut(duration: 0.3)) {
                     showSplash = false
                 }
             }
@@ -82,38 +86,38 @@ struct ContentView: View {
 
     private var splashOverlay: some View {
         ZStack {
-            LinearGradient(
-                colors: [Color.white, Color.blue.opacity(0.08)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            .ignoresSafeArea()
+            Color.white.ignoresSafeArea()
 
-            VStack(spacing: 16) {
+            VStack(spacing: 18) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    Circle()
                         .fill(
-                            LinearGradient(
-                                colors: [Color.blue, Color.indigo],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
+                            RadialGradient(
+                                colors: [
+                                    Color(red: 0.38, green: 0.65, blue: 1.0),
+                                    Color(red: 0.62, green: 0.84, blue: 1.0),
+                                    Color(red: 0.84, green: 0.92, blue: 1.0)
+                                ],
+                                center: .topTrailing,
+                                startRadius: 8,
+                                endRadius: 68
                             )
                         )
-                        .frame(width: 84, height: 84)
-                        .shadow(color: Color.blue.opacity(0.28), radius: 16, y: 8)
+                        .frame(width: 92, height: 92)
+                        .shadow(color: Color.blue.opacity(0.22), radius: 20, y: 8)
 
-                    Image(systemName: "waveform.and.mic")
-                        .font(.system(size: 36, weight: .semibold))
+                    Image(systemName: "book")
+                        .font(.system(size: 36, weight: .medium))
                         .foregroundStyle(.white)
                 }
 
                 VStack(spacing: 4) {
                     Text("ItalSync")
-                        .font(.system(size: 28, weight: .bold, design: .rounded))
-                        .foregroundStyle(Color.primary)
+                        .font(.system(size: 26, weight: .bold, design: .rounded))
+                        .foregroundStyle(Color(white: 0.12))
 
                     Text("意大利语课堂实时双语同传")
-                        .font(.system(size: 14, weight: .medium))
+                        .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(.secondary)
                 }
             }
@@ -124,133 +128,185 @@ struct ContentView: View {
 
     private var lectureDetailView: some View {
         VStack(spacing: 0) {
-            // LecSync Clean White Top Navigation Bar
-            VStack(spacing: 10) {
-                HStack(spacing: 10) {
-                    Button {
-                        if vm.isRecording { vm.stopRecording() }
-                        showHome = true
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "chevron.left")
-                                .font(.system(size: 16, weight: .semibold))
-                            Text("首页")
-                                .font(.system(size: 15, weight: .medium))
-                        }
-                        .foregroundStyle(Color.blue)
-                    }
+            topNavigationBar
 
-                    Spacer()
+            if useSplitLayout {
+                splitContentArea
+            } else {
+                singleContentArea
+            }
+        }
+        .background(pageBg.ignoresSafeArea())
+    }
 
-                    Button {
-                        titleDraft = vm.activeSession.title
-                        showRenameTitle = true
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text(vm.activeSession.title)
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(Color.primary)
-                                .lineLimit(1)
-                            Image(systemName: "pencil")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+    private var topNavigationBar: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 10) {
+                Button {
+                    if vm.isRecording { vm.stopRecording() }
+                    showHome = true
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundStyle(Color(white: 0.15))
+                        .frame(width: 32, height: 32)
+                }
 
-                    Spacer()
-
-                    HStack(spacing: 8) {
-                        if hSizeClass == .regular {
-                            Button {
-                                withAnimation(.easeInOut(duration: 0.2)) {
-                                    ipadSplitEnabled.toggle()
-                                }
-                            } label: {
-                                Label(ipadSplitEnabled ? "双栏" : "单栏", systemImage: ipadSplitEnabled ? "rectangle.split.2x1" : "rectangle")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .background(ipadSplitEnabled ? Color.blue.opacity(0.12) : Color(.systemGray6))
-                                    .foregroundStyle(ipadSplitEnabled ? Color.blue : Color.secondary)
-                                    .clipShape(Capsule())
-                            }
-                        }
-
-                        Button {
-                            showSettings = true
-                        } label: {
-                            Image(systemName: "gearshape.fill")
-                                .font(.system(size: 15))
-                                .foregroundStyle(Color(.systemGray))
-                                .frame(width: 34, height: 34)
-                                .background(Color(.systemGray6))
-                                .clipShape(Circle())
-                        }
+                Button {
+                    titleDraft = vm.activeSession.title
+                    showRenameTitle = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "folder")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(Color(white: 0.35))
+                        Text(vm.activeSession.title)
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(Color(white: 0.12))
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Color(white: 0.55))
                     }
                 }
 
-                if !useSplitLayout {
-                    Picker("视图", selection: $selectedTab) {
-                        Text("实时实录").tag(0)
-                        Text("AI 笔记").tag(1)
-                        Text("AI 问答").tag(2)
+                Spacer()
+
+                if hSizeClass == .regular {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            ipadSplitEnabled.toggle()
+                        }
+                    } label: {
+                        Image(systemName: ipadSplitEnabled ? "rectangle.split.2x1" : "rectangle")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(Color(white: 0.35))
+                            .frame(width: 32, height: 32)
+                            .background(Color.white)
+                            .clipShape(Circle())
                     }
-                    .pickerStyle(.segmented)
+                }
+
+                Button {
+                    showSettings = true
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(Color(white: 0.3))
+                        .frame(width: 34, height: 34)
+                        .background(Color.white)
+                        .clipShape(Circle())
+                        .shadow(color: Color.black.opacity(0.04), radius: 4, y: 1)
+                }
+
+                Button {
+                    vm.toggleRecording()
+                } label: {
+                    Text(vm.isRecording ? "暂停" : "开始")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .background(vm.isRecording ? Color(red: 0.90, green: 0.26, blue: 0.28) : Color(red: 0.18, green: 0.48, blue: 0.98))
+                        .clipShape(Capsule())
+                        .shadow(
+                            color: (vm.isRecording ? Color.red : Color.blue).opacity(0.22),
+                            radius: 6,
+                            y: 2
+                        )
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 8)
-            .padding(.bottom, 10)
-            .background(Color.white)
-            .overlay(alignment: .bottom) { Divider() }
 
-            // Main Content Area (iPad Split View vs iPhone Single View)
-            if useSplitLayout {
-                HStack(spacing: 0) {
-                    LiveTranscriptView(
-                        displayMode: $displayMode,
-                        onOpenGlossary: { showGlossary = true },
-                        onOpenSettings: { showSettings = true }
-                    )
-                    .frame(maxWidth: .infinity)
-
-                    Divider()
-
-                    VStack(spacing: 0) {
-                        Picker("右侧面板", selection: $rightPaneTab) {
-                            Text("AI 笔记").tag(0)
-                            Text("AI 问答").tag(1)
-                        }
-                        .pickerStyle(.segmented)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(Color.white)
-                        .overlay(alignment: .bottom) { Divider() }
-
-                        if rightPaneTab == 0 {
-                            NotesView()
-                        } else {
-                            AssistantChatView()
-                        }
-                    }
-                    .frame(width: 380)
-                    .background(Color(.systemGroupedBackground))
+            if !useSplitLayout {
+                HStack(spacing: 6) {
+                    tabPill(title: "实时实录", tag: 0)
+                    tabPill(title: "AI 笔记", tag: 1)
+                    tabPill(title: "AI 问答", tag: 2)
                 }
-            } else {
-                switch selectedTab {
-                case 0:
-                    LiveTranscriptView(
-                        displayMode: $displayMode,
-                        onOpenGlossary: { showGlossary = true },
-                        onOpenSettings: { showSettings = true }
-                    )
-                case 1:
+                .padding(3)
+                .background(Color.black.opacity(0.05))
+                .clipShape(Capsule())
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .padding(.bottom, 10)
+        .background(pageBg)
+    }
+
+    private func tabPill(title: String, tag: Int) -> some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.18)) {
+                selectedTab = tag
+            }
+        } label: {
+            Text(title)
+                .font(.system(size: 13, weight: selectedTab == tag ? .semibold : .medium))
+                .foregroundStyle(selectedTab == tag ? Color(white: 0.12) : Color(white: 0.48))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+                .background(selectedTab == tag ? Color.white : Color.clear)
+                .clipShape(Capsule())
+                .shadow(color: selectedTab == tag ? Color.black.opacity(0.05) : .clear, radius: 3, y: 1)
+        }
+    }
+
+    private var splitContentArea: some View {
+        HStack(spacing: 0) {
+            LiveTranscriptView(
+                displayMode: $displayMode,
+                onOpenGlossary: { showGlossary = true },
+                onOpenSettings: { showSettings = true },
+                onQuickAskAI: { prompt in
+                    rightPaneTab = 1
+                    Task { await vm.askAssistant(prompt) }
+                },
+                onOpenAIChat: { rightPaneTab = 1 }
+            )
+            .frame(maxWidth: .infinity)
+
+            Divider()
+
+            VStack(spacing: 0) {
+                Picker("右侧面板", selection: $rightPaneTab) {
+                    Text("AI 笔记").tag(0)
+                    Text("AI 问答").tag(1)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Color.white)
+                .overlay(alignment: .bottom) { Divider() }
+
+                if rightPaneTab == 0 {
                     NotesView()
-                default:
+                } else {
                     AssistantChatView()
                 }
             }
+            .frame(width: 380)
+            .background(pageBg)
         }
-        .background(Color.white)
+    }
+
+    @ViewBuilder
+    private var singleContentArea: some View {
+        switch selectedTab {
+        case 0:
+            LiveTranscriptView(
+                displayMode: $displayMode,
+                onOpenGlossary: { showGlossary = true },
+                onOpenSettings: { showSettings = true },
+                onQuickAskAI: { prompt in
+                    selectedTab = 2
+                    Task { await vm.askAssistant(prompt) }
+                },
+                onOpenAIChat: { selectedTab = 2 }
+            )
+        case 1:
+            NotesView()
+        default:
+            AssistantChatView()
+        }
     }
 }

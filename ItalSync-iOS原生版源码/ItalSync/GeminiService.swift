@@ -151,7 +151,7 @@ enum GeminiService {
         systemPrompt: String,
         userText: String,
         maxTokens: Int,
-        disableThinking: Bool = true,
+        thinkingModeAttempt: Int = 0,
         onToken: @escaping @MainActor (String) -> Void
     ) async throws -> String {
         guard let url = resolveChatCompletionsURL(baseUrl) else {
@@ -168,9 +168,11 @@ enum GeminiService {
                 ["role": "user", "content": userText]
             ]
         ]
-        if disableThinking {
-            body["enable_thinking"] = false
+        // DeepSeek V4 official parameter to turn OFF deep thinking:
+        if thinkingModeAttempt == 0 {
             body["thinking"] = ["type": "disabled"]
+        } else if thinkingModeAttempt == 1 {
+            body["reasoning_effort"] = "none"
         }
 
         var req = URLRequest(url: url)
@@ -182,7 +184,7 @@ enum GeminiService {
 
         let (bytes, response) = try await URLSession.shared.bytes(for: req)
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if code == 400 && disableThinking {
+        if code == 400 && thinkingModeAttempt < 2 {
             return try await streamDeepSeek(
                 apiKey: apiKey,
                 model: model,
@@ -190,7 +192,7 @@ enum GeminiService {
                 systemPrompt: systemPrompt,
                 userText: userText,
                 maxTokens: maxTokens,
-                disableThinking: false,
+                thinkingModeAttempt: thinkingModeAttempt + 1,
                 onToken: onToken
             )
         }
@@ -460,7 +462,7 @@ enum GeminiService {
         temperature: Double,
         maxTokens: Int,
         jsonMode: Bool,
-        disableThinking: Bool = true
+        thinkingModeAttempt: Int = 0
     ) async throws -> String {
         guard let url = resolveChatCompletionsURL(baseUrl) else {
             throw NSError(domain: "DeepSeek", code: -1, userInfo: [NSLocalizedDescriptionKey: "无效接口地址"])
@@ -473,9 +475,10 @@ enum GeminiService {
             "max_tokens": maxTokens,
             "stream": false
         ]
-        if disableThinking {
-            body["enable_thinking"] = false
+        if thinkingModeAttempt == 0 {
             body["thinking"] = ["type": "disabled"]
+        } else if thinkingModeAttempt == 1 {
+            body["reasoning_effort"] = "none"
         }
         if jsonMode {
             body["response_format"] = ["type": "json_object"]
@@ -489,7 +492,7 @@ enum GeminiService {
 
         let (data, resp) = try await URLSession.shared.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        if code == 400 && disableThinking {
+        if code == 400 && thinkingModeAttempt < 2 {
             return try await requestDeepSeekText(
                 apiKey: apiKey,
                 model: model,
@@ -498,7 +501,7 @@ enum GeminiService {
                 temperature: temperature,
                 maxTokens: maxTokens,
                 jsonMode: jsonMode,
-                disableThinking: false
+                thinkingModeAttempt: thinkingModeAttempt + 1
             )
         }
         guard (200...299).contains(code) else {

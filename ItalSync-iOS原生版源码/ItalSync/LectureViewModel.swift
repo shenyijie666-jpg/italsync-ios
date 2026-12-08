@@ -46,6 +46,9 @@ final class LectureViewModel: ObservableObject {
     private var pendingFinalJobs: [(UUID, String)] = []
     private var wakeContinuation: AsyncStream<Void>.Continuation?
     private var isTranslationLoopActive = false
+    private var lastInterimPushAt = Date.distantPast
+    private var lastLiveAiInterimAt = Date.distantPast
+    private var liveAiInterimTask: Task<Void, Never>? = nil
 
     private let sessionsKey = "italsync_native_sessions_v1"
     private let settingsKey = "italsync_native_settings_v1"
@@ -138,6 +141,7 @@ final class LectureViewModel: ObservableObject {
     }
 
     /// Zero-backlog translation loop inside SwiftUI's `.translationTask(vm.translationConfig)`
+    /// Creates a FRESH AsyncStream every time `.translationTask` starts so restarts never break!
     func runNativeTranslationLoop(session: TranslationSession) async {
         let (stream, continuation) = AsyncStream<Void>.makeStream()
         self.wakeContinuation?.finish()
@@ -152,6 +156,7 @@ final class LectureViewModel: ObservableObject {
             await checkOfflinePacksStatus()
         }
 
+        // Immediately wake if any text arrived while prepareTranslation was running
         if pendingInterimText != nil || !pendingFinalJobs.isEmpty {
             continuation.yield(())
         }
@@ -159,16 +164,13 @@ final class LectureViewModel: ObservableObject {
         for await _ in stream {
             if Task.isCancelled { break }
             while !Task.isCancelled {
-                // 实时预览最高优先级：永远先翻译当前正在说的每个新词，不被后台定稿排队挡住！
-                let nextInterim: String? = pendingInterimText
-                if nextInterim != nil {
+                let nextFinal: (UUID, String)? = pendingFinalJobs.isEmpty ? nil : pendingFinalJobs.removeFirst()
+                let nextInterim: String? = nextFinal == nil ? pendingInterimText : nil
+                if nextFinal == nil {
                     pendingInterimText = nil
                 }
-                let nextFinal: (UUID, String)? = (nextInterim == nil && !pendingFinalJobs.isEmpty)
-                    ? pendingFinalJobs.removeFirst()
-                    : nil
 
-                guard let textToTranslate = (nextInterim ?? nextFinal?.1)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                guard let textToTranslate = (nextFinal?.1 ?? nextInterim)?.trimmingCharacters(in: .whitespacesAndNewlines),
                       !textToTranslate.isEmpty else {
                     break
                 }
@@ -184,12 +186,14 @@ final class LectureViewModel: ObservableObject {
                         let response = try await session.translate(textToTranslate)
                         translated = response.targetText
                     } catch {
+                        // Fallback to fast online translation if Apple offline pack isn't downloaded yet
                         translated = (await Self.fallbackFastTranslate(text: textToTranslate, direction: dir)) ?? textToTranslate
                     }
                 }
 
                 if let (segId, _) = nextFinal {
-                    updateSegment(segId, persist: true) { seg in
+                    // Only overwrite with offline translation if Gemini hasn't already started polishing this segment
+                    updateSegment(segId) { seg in
                         if !seg.isAiPolished {
                             seg.translation = translated
                         }
@@ -223,29 +227,9 @@ final class LectureViewModel: ObservableObject {
         return nil
     }
 
-    private func enqueueOfflineFallback(segmentId: UUID, text: String) {
-        self.pendingFinalJobs.append((segmentId, text))
-        if self.isTranslationLoopActive {
-            self.wakeContinuation?.yield(())
-        } else {
-            let dir = self.activeSession.direction
-            Task {
-                if let fallback = await Self.fallbackFastTranslate(text: text, direction: dir) {
-                    self.updateSegment(segmentId, persist: true) { seg in
-                        if !seg.isAiPolished { seg.translation = fallback }
-                    }
-                }
-                self.refreshTranslationConfig()
-            }
-        }
-    }
-
     private func runStreamingGeminiPolish(segmentId: UUID, original: String) async {
         let key = settings.geminiApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else {
-            enqueueOfflineFallback(segmentId: segmentId, text: original)
-            return
-        }
+        guard !key.isEmpty else { return }
         let items = activeGlossary?.items ?? []
         let dir = activeSession.direction
         let prevCtx = activeSession.segments.suffix(3).dropLast().map(\.original).joined(separator: " ")
@@ -259,21 +243,19 @@ final class LectureViewModel: ObservableObject {
                 glossary: items,
                 recentContext: prevCtx
             ) { [weak self] partial in
-                self?.updateSegment(segmentId, persist: false) { seg in
+                self?.updateSegment(segmentId) { seg in
                     seg.translation = partial
                     seg.isAiPolished = true
                 }
             }
             if !finalPolished.isEmpty {
-                updateSegment(segmentId, persist: true) { seg in
+                updateSegment(segmentId) { seg in
                     seg.translation = finalPolished
                     seg.isAiPolished = true
                 }
-            } else {
-                enqueueOfflineFallback(segmentId: segmentId, text: original)
             }
         } catch {
-            enqueueOfflineFallback(segmentId: segmentId, text: original)
+            // Keep fast Apple offline translation cleanly if Gemini is offline/busy
         }
     }
 
@@ -290,12 +272,41 @@ final class LectureViewModel: ObservableObject {
         hybridSpeech.onInterim = { [weak self] text in
             guard let self else { return }
             self.interimOriginal = text
-            // 方案一：彻底取消冷却延迟，每蹦出几个字母立刻由苹果本地芯片 0.05 秒极速预览
-            self.pendingInterimText = text
-            self.wakeContinuation?.yield(())
+            let now = Date()
+            if now.timeIntervalSince(self.lastInterimPushAt) >= 0.18 {
+                self.lastInterimPushAt = now
+                self.pendingInterimText = text
+                self.wakeContinuation?.yield(())
+            }
+
+            // Live real-time AI streaming translation during speech (throttled to 1.4s to stay rate-safe)
+            let key = self.settings.geminiApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if self.settings.aiAutoPolish && !key.isEmpty && text.count >= 18 && now.timeIntervalSince(self.lastLiveAiInterimAt) >= 1.4 {
+                self.lastLiveAiInterimAt = now
+                self.liveAiInterimTask?.cancel()
+                let items = self.activeGlossary?.items ?? []
+                let dir = self.activeSession.direction
+                let model = self.settings.geminiModel
+                let prevCtx = self.activeSession.segments.suffix(2).map(\.original).joined(separator: " ")
+                self.liveAiInterimTask = Task { [weak self] in
+                    _ = try? await GeminiService.streamTranslate(
+                        apiKey: key,
+                        model: model,
+                        original: text,
+                        direction: dir,
+                        glossary: items,
+                        recentContext: prevCtx
+                    ) { [weak self] partial in
+                        guard let self, !self.interimOriginal.isEmpty else { return }
+                        self.interimTranslation = partial
+                    }
+                }
+            }
         }
         hybridSpeech.onFinal = { [weak self] finalText in
             guard let self else { return }
+            self.liveAiInterimTask?.cancel()
+            self.liveAiInterimTask = nil
 
             let sec = Int(Date().timeIntervalSince(self.startTime)) + self.baseElapsed
             let items = self.activeGlossary?.items ?? []
@@ -314,15 +325,27 @@ final class LectureViewModel: ObservableObject {
 
             self.sessions[self.activeSessionIndex].segments.append(seg)
             self.saveAll()
+            self.pendingFinalJobs.append((seg.id, finalText))
 
-            let key = self.settings.geminiApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            if self.settings.aiAutoPolish && !key.isEmpty {
-                // 断句后 0ms 立刻由 Gemini 接手流式精翻
+            // 0ms head-start: launch Gemini SSE streaming IMMEDIATELY in parallel with Apple offline!
+            if self.settings.aiAutoPolish && !self.settings.geminiApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && finalText.count >= 8 {
                 Task {
                     await self.runStreamingGeminiPolish(segmentId: seg.id, original: finalText)
                 }
+            }
+
+            if self.isTranslationLoopActive {
+                self.wakeContinuation?.yield(())
             } else {
-                self.enqueueOfflineFallback(segmentId: seg.id, text: finalText)
+                let dir = self.activeSession.direction
+                Task {
+                    if let fallback = await Self.fallbackFastTranslate(text: finalText, direction: dir) {
+                        self.updateSegment(seg.id) { seg in
+                            if !seg.isAiPolished { seg.translation = fallback }
+                        }
+                    }
+                    self.refreshTranslationConfig()
+                }
             }
         }
     }
@@ -539,13 +562,11 @@ final class LectureViewModel: ObservableObject {
         isAssigningSpeakers = false
     }
 
-    private func updateSegment(_ id: UUID, persist: Bool = true, mutate: (inout TranscriptSegment) -> Void) {
+    private func updateSegment(_ id: UUID, mutate: (inout TranscriptSegment) -> Void) {
         for sessIdx in sessions.indices {
             if let segIdx = sessions[sessIdx].segments.firstIndex(where: { $0.id == id }) {
                 mutate(&sessions[sessIdx].segments[segIdx])
-                if persist {
-                    saveAll()
-                }
+                saveAll()
                 return
             }
         }

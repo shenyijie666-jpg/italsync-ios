@@ -1,10 +1,9 @@
 import Foundation
 
 /// Gemini AI Engine for:
-/// 1. Pass-2 Context-Aware Natural Translation Polish (with active Italian Glossary)
-/// 2. Ultra-fast Live Interim Streaming Preview (fastPreview mode)
-/// 3. LecSync-style Structured Lecture Notes (Summary, Outline, Key Terms, Review Questions)
-/// 4. AI Classroom Q&A Tutor & Speaker Diarization
+/// 1. LecSync-style Natural Tone & Logical Restructuring Translation
+/// 2. Structured Lecture Notes (Summary, Outline, Key Terms, Review Questions)
+/// 3. AI Classroom Q&A Tutor & Speaker Diarization
 enum GeminiService {
     private static let base = "https://generativelanguage.googleapis.com/v1beta/models"
 
@@ -25,28 +24,11 @@ enum GeminiService {
         glossary: [GlossaryItem],
         recentContext: String
     ) async throws -> String {
-        let dirDesc = direction == .zhToIt
-            ? "将用户的中文实时语音片段精准、地道地翻译成意大利语。"
-            : "将用户的意大利语实时语音片段精准、流畅地翻译成自然简体中文（适合中国留学生阅读，去除机翻腔）。"
-
-        let glossHint = glossary.isEmpty
-            ? ""
-            : "\n【专业术语表（必须优先使用）】：\n" + glossary.prefix(30).map { "\($0.italian)=\($0.chinese)" }.joined(separator: "; ")
-
-        let ctxHint = recentContext.isEmpty ? "" : "\n【前文参考（仅用于理解语境，绝对禁止重复翻译前文内容）】：\n\(recentContext)"
-
-        let sysPrompt = """
-        你是一名专业的实时同声传译引擎。\(dirDesc)
-        严格遵守以下规则：
-        1. 输入是实时语音识别切分出的片段，经常是不完整的半句话（可能缺少主语或动词）。请顺着语境直接译出对应的半句，不要强行补全，也绝对不要输出“这句话没有动词”、“句子不完整”等任何报错、语法点评或解释。
-        2. 只翻译用户发送的当前原文，绝对不要把【前文参考】里的内容再重复翻译一遍。
-        3. 只输出纯译文，不要加引号、前缀或多余标点。\(glossHint)\(ctxHint)
-        """
-
+        let sysPrompt = buildLivePrompt(direction: direction, glossary: glossary, recentContext: recentContext)
         let body: [String: Any] = [
             "system_instruction": ["parts": [["text": sysPrompt]]],
             "contents": [["role": "user", "parts": [["text": original]]]],
-            "generationConfig": ["temperature": 0.1, "maxOutputTokens": 256]
+            "generationConfig": ["temperature": 0.15, "maxOutputTokens": 300]
         ]
         return try await requestText(apiKey: apiKey, model: model, body: body)
     }
@@ -66,25 +48,9 @@ enum GeminiService {
         if fastPreview {
             sysPrompt = direction == .zhToIt
                 ? "把这段实时语音片段直接翻译成自然意大利语，只输出译文，不要解释或报错。"
-                : "把这段意大利语实时语音片段直接翻译成自然简体中文，只输出译文，不要解释或报错。"
+                : "把这段意大利语实时语音片段直接翻译成自然简体中文，保留语气，只输出译文，不要解释。"
         } else {
-            let dirDesc = direction == .zhToIt
-                ? "将用户的中文实时语音片段精准、地道地翻译成意大利语。"
-                : "将用户的意大利语实时语音片段精准、流畅地翻译成自然简体中文（去除机翻腔）。"
-
-            let glossHint = glossary.isEmpty
-                ? ""
-                : "\n【专业术语表（必须优先使用）】：\n" + glossary.prefix(20).map { "\($0.italian)=\($0.chinese)" }.joined(separator: "; ")
-
-            let ctxHint = recentContext.isEmpty ? "" : "\n【前文参考（仅用于理解语境和衔接，绝对禁止重复翻译前文内容）】：\n\(recentContext)"
-
-            sysPrompt = """
-            你是一名专业的实时同声传译引擎。\(dirDesc)
-            严格遵守以下规则：
-            1. 输入是实时语音识别切分出的片段，经常是不完整的半句话（可能缺少主语或动词）。请顺着语境直接译出对应的半句，不要强行补全，也绝对不要输出“这句话没有动词”、“句子不完整”等任何报错、语法点评或解释。
-            2. 只翻译用户发送的当前原文，绝对不要把【前文参考】里的内容再重复翻译一遍。
-            3. 只输出纯译文，不要加引号、前缀或多余标点。\(glossHint)\(ctxHint)
-            """
+            sysPrompt = buildLivePrompt(direction: direction, glossary: glossary, recentContext: recentContext)
         }
 
         let encodedModel = model.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? model
@@ -96,7 +62,7 @@ enum GeminiService {
         let body: [String: Any] = [
             "system_instruction": ["parts": [["text": sysPrompt]]],
             "contents": [["role": "user", "parts": [["text": original]]]],
-            "generationConfig": ["temperature": 0.1, "maxOutputTokens": fastPreview ? 128 : 256]
+            "generationConfig": ["temperature": 0.15, "maxOutputTokens": fastPreview ? 128 : 300]
         ]
 
         var req = URLRequest(url: url)
@@ -133,6 +99,31 @@ enum GeminiService {
             }
         }
         return full.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func buildLivePrompt(
+        direction: DirectionMode,
+        glossary: [GlossaryItem],
+        recentContext: String
+    ) -> String {
+        let dirDesc = direction == .zhToIt
+            ? "将用户的中文实时发言地道、自然地口译成意大利语。"
+            : "将用户的意大利语实时发言口译成自然流畅的简体中文（彻底去除机翻腔）。"
+
+        let glossHint = glossary.isEmpty
+            ? ""
+            : "\n【专业术语表（必须优先使用）】：\n" + glossary.prefix(25).map { "\($0.italian)=\($0.chinese)" }.joined(separator: "; ")
+
+        let ctxHint = recentContext.isEmpty ? "" : "\n【前文参考（仅用于理解语境与衔接，绝对禁止重复翻译前文内容）】：\n\(recentContext)"
+
+        return """
+        你是一名顶级的同声传译专家（对标 LecSync 风格）。\(dirDesc)
+        请严格遵守以下原则：
+        1. 贴合人的语气与停顿：准确传达说话人的口吻、情绪和自然停顿（例如 Eh 译作“嗯”，Quindi 译作“所以”，自我修正或强调停顿可用“——”自然过渡）。
+        2. 按人类逻辑重组表达：自动揉顺口语中的卡顿、无意义重复和意大利语倒装语序，按地道中文的思维逻辑呈现，不要逐字死板直译。
+        3. 若输入是不完整的半句话，请顺着语境直接译出对应半句，绝对不要输出任何报错、语法点评或解释。
+        4. 只翻译当前原文，绝对不要重复翻译【前文参考】里的内容；只输出纯译文，不加引号或前缀。\(glossHint)\(ctxHint)
+        """
     }
 
     static func generateLectureNotes(

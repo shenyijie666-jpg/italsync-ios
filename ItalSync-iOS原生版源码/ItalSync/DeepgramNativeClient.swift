@@ -2,9 +2,8 @@ import Foundation
 
 /// Thread-safe, batched native iOS WebSocket client for Deepgram Nova-2:
 /// - Serializes all state & sends on a single DispatchQueue (zero data races)
-/// - Batches 16kHz PCM16 into ~200ms frames (6400 bytes, ~5 frames/sec) so URLSessionWebSocketTask
-///   NEVER overflows or drops after 1-2 sentences!
-/// - Only signals onConnected inside didOpenWithProtocol when handshake truly succeeds.
+/// - Batches 16kHz PCM16 into ~200ms frames (6400 bytes, ~5 frames/sec)
+/// - Smart punctuation-aware segmentation (LecSync style)
 final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
     private let queue = DispatchQueue(label: "italsync.deepgram.serial")
     private var task: URLSessionWebSocketTask?
@@ -38,7 +37,7 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
                 URLQueryItem(name: "interim_results", value: "true"),
                 URLQueryItem(name: "punctuate", value: "true"),
                 URLQueryItem(name: "smart_format", value: "true"),
-                URLQueryItem(name: "endpointing", value: "350"),
+                URLQueryItem(name: "endpointing", value: "600"),
                 URLQueryItem(name: "utterance_end_ms", value: "1000")
             ]
 
@@ -52,7 +51,6 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
                 "Token \(apiKey.trimmingCharacters(in: .whitespacesAndNewlines))",
                 forHTTPHeaderField: "Authorization"
             )
-            // CRITICAL for iOS URLSessionWebSocketTask: never use short timeoutInterval (10s kills active sockets!)
             req.timeoutInterval = 86_400
 
             let cfg = URLSessionConfiguration.default
@@ -96,7 +94,6 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
-    /// Batches incoming PCM16 audio into ~200ms (6400-byte) chunks and sends strictly sequentially.
     func sendPCM16(_ data: Data) {
         queue.async { [weak self] in
             guard let self, self.isConnected, self.task != nil else { return }
@@ -183,7 +180,19 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
 
         if isFinal {
             accumulatedFinal = accumulatedFinal.isEmpty ? transcript : "\(accumulatedFinal) \(transcript)"
-            if speechFinal || accumulatedFinal.count >= 85 {
+            let endsWithSentencePunct =
+                accumulatedFinal.hasSuffix(".") ||
+                accumulatedFinal.hasSuffix("?") ||
+                accumulatedFinal.hasSuffix("!") ||
+                accumulatedFinal.hasSuffix("。") ||
+                accumulatedFinal.hasSuffix("？") ||
+                accumulatedFinal.hasSuffix("！")
+            let endsWithClausePunct =
+                accumulatedFinal.hasSuffix(",") ||
+                accumulatedFinal.hasSuffix(";") ||
+                accumulatedFinal.hasSuffix("，")
+
+            if endsWithSentencePunct || speechFinal || (endsWithClausePunct && accumulatedFinal.count >= 90) || accumulatedFinal.count >= 160 {
                 flushAccumulatedLocked()
             } else {
                 let preview = accumulatedFinal

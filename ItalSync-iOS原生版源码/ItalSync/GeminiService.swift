@@ -8,6 +8,16 @@ enum GeminiService {
     private static let geminiBase = "https://generativelanguage.googleapis.com/v1beta/models"
     private static let defaultDeepSeekBase = "https://api.deepseek.com/v1"
 
+    /// Dedicated HTTP/2 keep-alive session for minimum Time-To-First-Token
+    private static let fastAISession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.waitsForConnectivity = false
+        cfg.httpMaximumConnectionsPerHost = 8
+        cfg.timeoutIntervalForRequest = 12
+        cfg.timeoutIntervalForResource = 25
+        return URLSession(configuration: cfg)
+    }()
+
     private static func resolveChatCompletionsURL(_ baseUrl: String) -> URL? {
         var trimmed = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { trimmed = defaultDeepSeekBase }
@@ -59,13 +69,15 @@ enum GeminiService {
     ) async throws -> String {
         let sysPrompt: String
         if fastPreview {
-            let glossHint = glossary.isEmpty
+            let lowerOrig = original.lowercased()
+            let matchedGloss = glossary.filter { lowerOrig.contains($0.italian.lowercased()) }.prefix(6)
+            let glossHint = matchedGloss.isEmpty
                 ? ""
-                : " 术语参考：" + glossary.prefix(15).map { "\($0.italian)=\($0.chinese)" }.joined(separator: "; ") + "。"
-            let ctxHint = recentContext.isEmpty ? "" : " 前文语境（不要重复翻译）：\(recentContext)。"
+                : " 词表:" + matchedGloss.map { "\($0.italian)=\($0.chinese)" }.joined(separator: ";")
+            let shortCtx = recentContext.isEmpty ? "" : " 上句:\(String(recentContext.suffix(55)))"
             sysPrompt = direction == .zhToIt
-                ? "直接把这段中文语音片段口译成自然意大利语。禁止任何思考过程、分析或解释，只输出纯译文。\(glossHint)\(ctxHint)"
-                : "直接把这段意大利语语音片段口译成自然简体中文，结合前文语境顺畅表达，若是半句话直接译出对应半句。禁止输出任何思考过程、分析、英文注释或引号，只输出纯中文译文。\(glossHint)\(ctxHint)"
+                ? "中译意，只输出意大利语，禁止解释。\(glossHint)\(shortCtx)"
+                : "意译中，自然流畅，半句直译，只输出纯简体中文，禁止思考或解释。\(glossHint)\(shortCtx)"
         } else {
             sysPrompt = buildLivePrompt(direction: direction, glossary: glossary, recentContext: recentContext)
         }
@@ -77,7 +89,8 @@ enum GeminiService {
                 baseUrl: baseUrl,
                 systemPrompt: sysPrompt,
                 userText: original,
-                maxTokens: fastPreview ? 128 : 300,
+                maxTokens: fastPreview ? 96 : 240,
+                temperature: fastPreview ? 0.0 : 0.15,
                 onToken: onToken
             )
         }
@@ -91,16 +104,16 @@ enum GeminiService {
         let body: [String: Any] = [
             "system_instruction": ["parts": [["text": sysPrompt]]],
             "contents": [["role": "user", "parts": [["text": original]]]],
-            "generationConfig": ["temperature": 0.15, "maxOutputTokens": fastPreview ? 128 : 300]
+            "generationConfig": ["temperature": fastPreview ? 0.0 : 0.15, "maxOutputTokens": fastPreview ? 96 : 240]
         ]
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
-        req.timeoutInterval = 15
+        req.timeoutInterval = 12
 
-        let (bytes, response) = try await URLSession.shared.bytes(for: req)
+        let (bytes, response) = try await fastAISession.bytes(for: req)
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(code) else {
             throw NSError(domain: "AI", code: code, userInfo: [NSLocalizedDescriptionKey: "Gemini 流式翻译错误 (\(code))"])
@@ -151,6 +164,7 @@ enum GeminiService {
         systemPrompt: String,
         userText: String,
         maxTokens: Int,
+        temperature: Double = 0.1,
         thinkingModeAttempt: Int = 0,
         onToken: @escaping @MainActor (String) -> Void
     ) async throws -> String {
@@ -161,18 +175,22 @@ enum GeminiService {
         var body: [String: Any] = [
             "model": model,
             "stream": true,
-            "temperature": 0.15,
+            "temperature": temperature,
             "max_tokens": maxTokens,
             "messages": [
                 ["role": "system", "content": systemPrompt],
                 ["role": "user", "content": userText]
             ]
         ]
-        // DeepSeek V4 official parameter to turn OFF deep thinking:
+        // Send BOTH DeepSeek official `thinking` AND OpenAI-standard `reasoning_effort`
+        // so gateways that silently drop non-OpenAI fields still disable thinking!
         if thinkingModeAttempt == 0 {
             body["thinking"] = ["type": "disabled"]
+            body["reasoning_effort"] = "none"
         } else if thinkingModeAttempt == 1 {
             body["reasoning_effort"] = "none"
+        } else if thinkingModeAttempt == 2 {
+            body["thinking"] = ["type": "disabled"]
         }
 
         var req = URLRequest(url: url)
@@ -180,11 +198,11 @@ enum GeminiService {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer \(apiKey.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
-        req.timeoutInterval = 15
+        req.timeoutInterval = 12
 
-        let (bytes, response) = try await URLSession.shared.bytes(for: req)
+        let (bytes, response) = try await fastAISession.bytes(for: req)
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if code == 400 && thinkingModeAttempt < 2 {
+        if code == 400 && thinkingModeAttempt < 3 {
             return try await streamDeepSeek(
                 apiKey: apiKey,
                 model: model,
@@ -192,6 +210,7 @@ enum GeminiService {
                 systemPrompt: systemPrompt,
                 userText: userText,
                 maxTokens: maxTokens,
+                temperature: temperature,
                 thinkingModeAttempt: thinkingModeAttempt + 1,
                 onToken: onToken
             )
@@ -228,24 +247,15 @@ enum GeminiService {
         glossary: [GlossaryItem],
         recentContext: String
     ) -> String {
-        let dirDesc = direction == .zhToIt
-            ? "将用户的中文实时发言地道、自然地口译成意大利语。"
-            : "将用户的意大利语实时发言口译成自然流畅的简体中文（彻底去除机翻腔）。"
-
         let glossHint = glossary.isEmpty
             ? ""
-            : "\n【专业术语表（必须优先使用）】：\n" + glossary.prefix(25).map { "\($0.italian)=\($0.chinese)" }.joined(separator: "; ")
+            : " 术语表：" + glossary.prefix(15).map { "\($0.italian)=\($0.chinese)" }.joined(separator: "; ") + "。"
+        let ctxHint = recentContext.isEmpty ? "" : " 前文参考（勿重复翻译）：\(String(recentContext.suffix(80)))。"
 
-        let ctxHint = recentContext.isEmpty ? "" : "\n【前文参考（仅用于理解语境与衔接，绝对禁止重复翻译前文内容）】：\n\(recentContext)"
-
-        return """
-        你是一名顶级的同声传译专家（对标 LecSync 风格）。\(dirDesc)
-        请严格遵守以下原则：
-        1. 贴合人的语气与停顿：准确传达说话人的口吻、情绪和自然停顿（例如 Eh 译作“嗯”，Quindi 译作“所以”，自我修正或强调停顿可用“——”自然过渡）。
-        2. 按人类逻辑重组表达：自动揉顺口语中的卡顿、无意义重复和意大利语倒装语序，按地道中文的思维逻辑呈现，不要逐字死板直译。
-        3. 若输入是不完整的半句话，请顺着语境直接译出对应半句，绝对不要输出任何报错、语法点评或解释。
-        4. 只翻译当前原文，绝对不要重复翻译【前文参考】里的内容；绝对禁止输出任何思考过程、分析、英文注释、引号或前缀，只输出最终纯译文。\(glossHint)\(ctxHint)
-        """
+        if direction == .zhToIt {
+            return "将用户输入的中文直接口译为自然地道的意大利语。只输出译文，不要思考、解释或引号。\(glossHint)\(ctxHint)"
+        }
+        return "将用户输入的意大利语直接口译为自然流畅的简体中文（贴合口语语气，半句直接译出对应半句）。只输出纯中文译文，严禁任何思考、分析、英文或引号。\(glossHint)\(ctxHint)"
     }
 
     static func generateLectureNotes(
@@ -477,8 +487,11 @@ enum GeminiService {
         ]
         if thinkingModeAttempt == 0 {
             body["thinking"] = ["type": "disabled"]
+            body["reasoning_effort"] = "none"
         } else if thinkingModeAttempt == 1 {
             body["reasoning_effort"] = "none"
+        } else if thinkingModeAttempt == 2 {
+            body["thinking"] = ["type": "disabled"]
         }
         if jsonMode {
             body["response_format"] = ["type": "json_object"]
@@ -490,9 +503,9 @@ enum GeminiService {
         req.setValue("Bearer \(apiKey.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await fastAISession.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        if code == 400 && thinkingModeAttempt < 2 {
+        if code == 400 && thinkingModeAttempt < 3 {
             return try await requestDeepSeekText(
                 apiKey: apiKey,
                 model: model,

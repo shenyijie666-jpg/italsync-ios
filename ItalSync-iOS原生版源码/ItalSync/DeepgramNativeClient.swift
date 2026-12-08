@@ -60,8 +60,8 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
             URLQueryItem(name: "channels", value: "1"),
             URLQueryItem(name: "interim_results", value: "true"),
             URLQueryItem(name: "punctuate", value: "true"),
-            URLQueryItem(name: "endpointing", value: "900"),
-            URLQueryItem(name: "utterance_end_ms", value: "1800")
+            URLQueryItem(name: "endpointing", value: "1100"),
+            URLQueryItem(name: "utterance_end_ms", value: "2200")
         ]
 
         guard let url = comps.url else {
@@ -140,7 +140,7 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
 
     private func drainSendQueueLocked() {
         guard isConnected, !isSending, let wsTask = task else { return }
-        guard pendingAudio.count >= 1600 else { return }
+        guard pendingAudio.count >= 640 else { return }
 
         let chunk = pendingAudio
         pendingAudio.removeAll(keepingCapacity: true)
@@ -198,7 +198,10 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
               let type = obj["type"] as? String else { return }
 
         if type == "UtteranceEnd" {
-            flushAccumulatedLocked()
+            // Only flush on UtteranceEnd if it's not a tiny dangling half-clause
+            if accumulatedFinal.count >= 80 || !Self.endsWithDanglingWord(accumulatedFinal) {
+                flushAccumulatedLocked()
+            }
             return
         }
 
@@ -225,8 +228,8 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
     /// 2. On speechFinal (natural pause), commits if we have a meaningful clause (>=18 chars or ends with punctuation).
     /// 3. On long run-on speech (>=145 chars without period), cuts cleanly at last comma or Italian conjunction.
     private func processSmartSegmentationLocked(speechFinal: Bool) {
-        // Step 1: Extract all complete sentences ending with . ? ! 。 ？ ！
-        while let splitIdx = Self.findFirstSentenceBoundary(in: accumulatedFinal, minChars: 12) {
+        // Step 1: Extract complete sentences ending with . ? ! 。 ？ ！ (min 35 chars so brief false periods don't chop mid-thought)
+        while let splitIdx = Self.findFirstSentenceBoundary(in: accumulatedFinal, minChars: 35) {
             let sentence = String(accumulatedFinal[..<splitIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
             let remainder = String(accumulatedFinal[splitIdx...]).trimmingCharacters(in: .whitespacesAndNewlines)
             accumulatedFinal = remainder
@@ -237,25 +240,25 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
 
         guard !accumulatedFinal.isEmpty else { return }
 
-        // Step 2: Natural pause (speechFinal) - commit immediately if punctuated, or only when it's a substantial non-dangling clause
+        // Step 2: Natural pause (speechFinal) - commit if punctuated or a substantial non-dangling sentence
         if speechFinal {
             if Self.endsWithSentencePunct(accumulatedFinal) ||
-                (accumulatedFinal.count >= 55 && !Self.endsWithDanglingWord(accumulatedFinal)) {
+                (accumulatedFinal.count >= 75 && !Self.endsWithDanglingWord(accumulatedFinal)) {
                 flushAccumulatedLocked()
                 return
             }
         }
 
-        // Step 3: Long nonstop lecture sentence without period -> split cleanly at comma or Italian conjunction
-        if accumulatedFinal.count >= 145 {
-            if let cutIdx = Self.findCleanClauseCutIndex(in: accumulatedFinal, minChars: 55) {
+        // Step 3: Very long nonstop lecture paragraph without period -> split cleanly at comma or Italian conjunction
+        if accumulatedFinal.count >= 220 {
+            if let cutIdx = Self.findCleanClauseCutIndex(in: accumulatedFinal, minChars: 95) {
                 let firstPart = String(accumulatedFinal[..<cutIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
                 let tailPart = String(accumulatedFinal[cutIdx...]).trimmingCharacters(in: .whitespacesAndNewlines)
                 accumulatedFinal = tailPart
                 if !firstPart.isEmpty {
                     DispatchQueue.main.async { self.onFinal?(firstPart) }
                 }
-            } else if accumulatedFinal.count >= 210 {
+            } else if accumulatedFinal.count >= 280 {
                 flushAccumulatedLocked()
                 return
             }

@@ -9,7 +9,6 @@ struct LiveTranscriptView: View {
     @State private var onlyBookmarked = false
     @State private var renamingSpeakerId: Int? = nil
     @State private var speakerNameDraft = ""
-    @State private var autoFollow = true
 
     private let speakerColors: [Color] = [.blue, .green, .purple, .orange, .pink]
 
@@ -121,135 +120,78 @@ struct LiveTranscriptView: View {
 
             // Continuous Scrollable Bilingual Transcript Stream
             ScrollViewReader { proxy in
-                ZStack(alignment: .bottomTrailing) {
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 0) {
-                            if visibleSegments.isEmpty && vm.interimOriginal.isEmpty {
-                                VStack(spacing: 12) {
-                                    Image(systemName: "waveform.circle.fill")
-                                        .font(.system(size: 54))
-                                        .foregroundStyle(Color.blue.opacity(0.85))
-                                    Text("点击下方蓝色按钮开始实时同传")
-                                        .font(.headline)
-                                    Text("Deepgram 云端识别 + 极速预览 + Gemini AI 语境精翻")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .multilineTextAlignment(.center)
-                                        .frame(maxWidth: 280)
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding(.top, 70)
-                            } else {
-                                ForEach(visibleSegments) { seg in
-                                    segmentRow(seg)
-                                    Divider().padding(.horizontal, 16)
-                                }
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        if visibleSegments.isEmpty && vm.interimOriginal.isEmpty {
+                            VStack(spacing: 12) {
+                                Image(systemName: "waveform.circle.fill")
+                                    .font(.system(size: 54))
+                                    .foregroundStyle(Color.blue.opacity(0.85))
+                                Text("点击下方蓝色按钮开始实时同传")
+                                    .font(.headline)
+                                Text("苹果本地离线语音包 0.1 秒极速出字 + Gemini AI 语境精翻与课堂笔记")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.center)
+                                    .frame(maxWidth: 280)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 70)
+                        } else {
+                            ForEach(visibleSegments) { seg in
+                                segmentRow(seg)
+                                Divider().padding(.horizontal, 16)
+                            }
 
-                                if !vm.interimOriginal.isEmpty {
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        HStack(spacing: 6) {
-                                            Circle()
-                                                .fill(Color.blue)
-                                                .frame(width: 7, height: 7)
-                                            Text("实时转录中…")
-                                                .font(.caption.bold())
-                                                .foregroundStyle(Color.blue)
-                                        }
-                                        if displayMode != .zhOnly {
-                                            Text(vm.interimOriginal)
-                                                .font(.system(size: origFontSize))
-                                                .foregroundStyle(Color.secondary)
-                                        }
-                                        if displayMode != .itOnly && !vm.interimTranslation.isEmpty {
-                                            Text(vm.interimTranslation)
-                                                .font(.system(size: transFontSize, weight: .semibold))
-                                                .foregroundStyle(Color.primary)
-                                        }
-                                    }
-                                    .padding(14)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(Color.blue.opacity(0.06))
-                                    .overlay(alignment: .leading) {
-                                        Rectangle()
+                            if !vm.interimOriginal.isEmpty {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack(spacing: 6) {
+                                        Circle()
                                             .fill(Color.blue)
-                                            .frame(width: 3.5)
+                                            .frame(width: 7, height: 7)
+                                        Text("实时离线同传中…")
+                                            .font(.caption.bold())
+                                            .foregroundStyle(Color.blue)
                                     }
-                                    .clipShape(RoundedRectangle(cornerRadius: 10))
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 8)
+                                    if displayMode != .zhOnly {
+                                        Text(vm.interimOriginal)
+                                            .font(.system(size: origFontSize))
+                                            .foregroundStyle(Color.secondary)
+                                    }
+                                    if displayMode != .itOnly && !vm.interimTranslation.isEmpty {
+                                        Text(vm.interimTranslation)
+                                            .font(.system(size: transFontSize, weight: .semibold))
+                                            .foregroundStyle(Color.primary)
+                                    }
                                 }
-                            }
-
-                            Color.clear
-                                .frame(height: 20)
-                                .id("BOTTOM_ANCHOR")
-                                .onAppear {
-                                    autoFollow = true
+                                .padding(14)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color.blue.opacity(0.06))
+                                .overlay(alignment: .leading) {
+                                    Rectangle()
+                                        .fill(Color.blue)
+                                        .frame(width: 3.5)
                                 }
-                        }
-                    }
-                    // 只有用户手指真正往下拉（向上翻看历史）时才暂停自动跟随
-                    .simultaneousGesture(
-                        DragGesture().onChanged { value in
-                            if value.translation.height > 15 {
-                                autoFollow = false
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
                             }
                         }
-                    )
-                    .onAppear {
-                        autoFollow = true
-                        scrollToBottom(proxy: proxy, animated: false)
-                    }
-                    .onChange(of: vm.activeSessionId) { _, _ in
-                        autoFollow = true
-                        scrollToBottom(proxy: proxy, animated: false)
-                    }
-                    .onChange(of: vm.activeSession.segments.count) { _, _ in
-                        if autoFollow {
-                            scrollToBottom(proxy: proxy, animated: false)
-                        }
-                    }
-                    .onChange(of: vm.activeSession.segments.last?.translation) { _, _ in
-                        if autoFollow {
-                            proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
-                        }
-                    }
-                    .onChange(of: vm.interimOriginal) { _, _ in
-                        if autoFollow {
-                            proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
-                        }
-                    }
-                    .onChange(of: vm.interimTranslation) { _, _ in
-                        if autoFollow {
-                            proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
-                        }
-                    }
 
-                    // 悬浮「回到最新」按钮：只有手动向上翻看历史时才出现
-                    if !autoFollow && !visibleSegments.isEmpty {
-                        Button {
-                            autoFollow = true
-                            scrollToBottom(proxy: proxy, animated: true)
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "arrow.down")
-                                    .font(.system(size: 12, weight: .bold))
-                                Text("回到最新")
-                                    .font(.system(size: 13, weight: .semibold))
-                            }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 9)
-                            .background(Color.blue)
-                            .clipShape(Capsule())
-                            .shadow(color: Color.blue.opacity(0.32), radius: 8, y: 4)
-                        }
-                        .padding(.trailing, 16)
-                        .padding(.bottom, 14)
-                        .transition(.scale.combined(with: .opacity))
+                        Color.clear.frame(height: 12).id("BOTTOM_ANCHOR")
                     }
                 }
-                .animation(.easeInOut(duration: 0.2), value: autoFollow)
+                .onChange(of: vm.activeSession.segments.count) { _, _ in
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
+                    }
+                }
+                .onChange(of: vm.interimOriginal) { _, _ in
+                    proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
+                }
+                .onChange(of: vm.interimTranslation) { _, _ in
+                    proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
+                }
             }
 
             // Dedicated Non-Overlapping LecSync Bottom Recording Bar
@@ -316,18 +258,6 @@ struct LiveTranscriptView: View {
                     vm.renameSpeaker(spk, name: speakerNameDraft)
                 }
                 renamingSpeakerId = nil
-            }
-        }
-    }
-
-    private func scrollToBottom(proxy: ScrollViewProxy, animated: Bool) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
-            if animated {
-                withAnimation(.easeOut(duration: 0.22)) {
-                    proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
-                }
-            } else {
-                proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
             }
         }
     }

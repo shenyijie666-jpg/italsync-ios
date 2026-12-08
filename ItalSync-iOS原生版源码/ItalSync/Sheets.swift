@@ -18,6 +18,11 @@ struct SettingsSheetView: View {
         "gemini-4-carbon"
     ]
 
+    private let deepseekModels = [
+        "deepseek-chat",
+        "deepseek-reasoner"
+    ]
+
     private let whisperVariants: [(String, String)] = [
         ("openai_whisper-base", "WhisperKit Base（约 145 MB · 极速）"),
         ("openai_whisper-small", "WhisperKit Small（约 250 MB · 更准）")
@@ -139,14 +144,37 @@ struct SettingsSheetView: View {
                     }
                 }
 
-                Section("Gemini AI 配置（精翻 / 笔记 / 问答 / 区分发言人）") {
-                    SecureField("粘贴 Gemini API Key (AIzaSy...)", text: $vm.settings.geminiApiKey)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                Section("AI 翻译与笔记引擎（支持 Gemini / DeepSeek 切换）") {
+                    Picker("AI 服务商", selection: $vm.settings.aiProvider) {
+                        ForEach(AIProvider.allCases) { p in
+                            Text(p.label).tag(p)
+                        }
+                    }
+                    .pickerStyle(.segmented)
 
-                    Picker("Gemini 模型", selection: $vm.settings.geminiModel) {
-                        ForEach(models, id: \.self) { m in
-                            Text(m).tag(m)
+                    if vm.settings.aiProvider == .deepseek {
+                        SecureField("粘贴 DeepSeek API Key (sk-...)", text: $vm.settings.deepseekApiKey)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+
+                        Picker("DeepSeek 模型", selection: $vm.settings.deepseekModel) {
+                            ForEach(deepseekModels, id: \.self) { m in
+                                Text(m).tag(m)
+                            }
+                        }
+
+                        Text("可在 platform.deepseek.com 用微信/支付宝充值使用，中文地道且几乎无限流。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        SecureField("粘贴 Gemini API Key (AIzaSy...)", text: $vm.settings.geminiApiKey)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+
+                        Picker("Gemini 模型", selection: $vm.settings.geminiModel) {
+                            ForEach(models, id: \.self) { m in
+                                Text(m).tag(m)
+                            }
                         }
                     }
 
@@ -156,11 +184,12 @@ struct SettingsSheetView: View {
                             testStatus = nil
                             do {
                                 let reply = try await GeminiService.testConnection(
-                                    apiKey: vm.settings.geminiApiKey.trimmingCharacters(in: .whitespacesAndNewlines),
-                                    model: vm.settings.geminiModel
+                                    apiKey: vm.settings.activeAiKey,
+                                    model: vm.settings.activeAiModel,
+                                    provider: vm.settings.aiProvider
                                 )
                                 testOk = true
-                                testStatus = "连接成功！模型回复：\(reply)"
+                                testStatus = "\(vm.settings.aiProvider.label) 连接成功！回复：\(reply)"
                             } catch {
                                 testOk = false
                                 testStatus = error.localizedDescription
@@ -169,11 +198,11 @@ struct SettingsSheetView: View {
                         }
                     } label: {
                         HStack {
-                            Text(testing ? "测试中…" : "测试 Gemini 连接")
+                            Text(testing ? "测试中…" : "测试 \(vm.settings.aiProvider.label) 连接")
                             if testing { Spacer(); ProgressView() }
                         }
                     }
-                    .disabled(testing || vm.settings.geminiApiKey.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(testing || vm.settings.activeAiKey.isEmpty)
 
                     if let status = testStatus {
                         Text(status)

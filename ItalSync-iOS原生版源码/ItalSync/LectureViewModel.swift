@@ -46,12 +46,6 @@ final class LectureViewModel: ObservableObject {
     private var pendingFinalJobs: [(UUID, String)] = []
     private var wakeContinuation: AsyncStream<Void>.Continuation?
     private var isTranslationLoopActive = false
-    private var lastInterimPushAt = Date.distantPast
-
-    // Direct real-time Gemini streaming state
-    private var lastLiveAiInterimAt = Date.distantPast
-    private var lastLiveAiInterimLen = 0
-    private var liveAiInterimTask: Task<Void, Never>? = nil
 
     private let sessionsKey = "italsync_native_sessions_v1"
     private let settingsKey = "italsync_native_settings_v1"
@@ -260,8 +254,7 @@ final class LectureViewModel: ObservableObject {
                 original: original,
                 direction: dir,
                 glossary: items,
-                recentContext: prevCtx,
-                fastPreview: false
+                recentContext: prevCtx
             ) { [weak self] partial in
                 self?.updateSegment(segmentId, persist: false) { seg in
                     seg.translation = partial
@@ -294,53 +287,17 @@ final class LectureViewModel: ObservableObject {
         hybridSpeech.onInterim = { [weak self] text in
             guard let self else { return }
             self.interimOriginal = text
-            let now = Date()
-            let key = self.settings.geminiApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            let useDirectGemini = self.settings.aiAutoPolish && !key.isEmpty
-
-            if useDirectGemini {
-                // 只要多出 3 个字母且距上次超过 0.35 秒就立刻用极简 Prompt 流式直译
-                let isFirst = self.interimTranslation.isEmpty && text.count >= 3
-                let isDue = now.timeIntervalSince(self.lastLiveAiInterimAt) >= 0.35 && abs(text.count - self.lastLiveAiInterimLen) >= 3
-                if isFirst || isDue {
-                    self.lastLiveAiInterimAt = now
-                    self.lastLiveAiInterimLen = text.count
-                    self.liveAiInterimTask?.cancel()
-                    let dir = self.activeSession.direction
-                    let model = self.settings.geminiModel
-                    self.liveAiInterimTask = Task { [weak self] in
-                        _ = try? await GeminiService.streamTranslate(
-                            apiKey: key,
-                            model: model,
-                            original: text,
-                            direction: dir,
-                            glossary: [],
-                            recentContext: "",
-                            fastPreview: true
-                        ) { [weak self] partial in
-                            guard let self, !self.interimOriginal.isEmpty else { return }
-                            self.interimTranslation = partial
-                        }
-                    }
-                }
-            } else {
-                if now.timeIntervalSince(self.lastInterimPushAt) >= 0.35 {
-                    self.lastInterimPushAt = now
-                    self.pendingInterimText = text
-                    self.wakeContinuation?.yield(())
-                }
-            }
+            // 方案一：彻底取消冷却延迟，每蹦出几个字母立刻由苹果本地芯片 0.05 秒极速预览
+            self.pendingInterimText = text
+            self.wakeContinuation?.yield(())
         }
         hybridSpeech.onFinal = { [weak self] finalText in
             guard let self else { return }
-            self.liveAiInterimTask?.cancel()
-            self.liveAiInterimTask = nil
-            self.lastLiveAiInterimLen = 0
 
             let sec = Int(Date().timeIntervalSince(self.startTime)) + self.baseElapsed
             let items = self.activeGlossary?.items ?? []
             let matchedKw = OfflineGlossary.matchKeywords(in: finalText, items: items)
-            let draftTrans = self.interimTranslation.isEmpty ? "AI 翻译中…" : self.interimTranslation
+            let draftTrans = self.interimTranslation.isEmpty ? "翻译中…" : self.interimTranslation
 
             let seg = TranscriptSegment(
                 elapsedSec: sec,
@@ -357,6 +314,7 @@ final class LectureViewModel: ObservableObject {
 
             let key = self.settings.geminiApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
             if self.settings.aiAutoPolish && !key.isEmpty {
+                // 断句后 0ms 立刻由 Gemini 接手流式精翻
                 Task {
                     await self.runStreamingGeminiPolish(segmentId: seg.id, original: finalText)
                 }
@@ -410,8 +368,6 @@ final class LectureViewModel: ObservableObject {
         guard isRecording else { return }
         timer?.invalidate()
         timer = nil
-        liveAiInterimTask?.cancel()
-        liveAiInterimTask = nil
         hybridSpeech.stop()
         isRecording = false
         interimOriginal = ""

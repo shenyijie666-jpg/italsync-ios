@@ -281,4 +281,34 @@ enum GeminiService {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody =
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        var lastError: Error?
+        for attempt in 0...2 {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if (200...299).contains(code) {
+                if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let candidates = obj["candidates"] as? [[String: Any]],
+                   let content = candidates.first?["content"] as? [String: Any],
+                   let parts = content["parts"] as? [[String: Any]],
+                   let text = parts.first?["text"] as? String {
+                    return text.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                return ""
+            }
+            let errBody = String(data: data, encoding: .utf8) ?? ""
+            lastError = NSError(
+                domain: "Gemini",
+                code: code,
+                userInfo: [NSLocalizedDescriptionKey: "Gemini API 错误 (\(code)): \(String(errBody.prefix(160)))"]
+            )
+            if code == 503 || code == 429 || code == 500, attempt < 2 {
+                try await Task.sleep(nanoseconds: UInt64(1_000_000_000 * (attempt + 1)))
+                continue
+            }
+            throw lastError!
+        }
+        throw lastError!
+    }
+}

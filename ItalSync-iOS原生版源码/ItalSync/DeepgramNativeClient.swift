@@ -39,7 +39,7 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
                 URLQueryItem(name: "punctuate", value: "true"),
                 URLQueryItem(name: "smart_format", value: "true"),
                 URLQueryItem(name: "endpointing", value: "350"),
-                URLQueryItem(name: "utterance_end_ms", value: "950")
+                URLQueryItem(name: "utterance_end_ms", value: "1000")
             ]
 
             guard let url = comps.url else {

@@ -196,13 +196,58 @@ enum ActiveEngineBadge: Equatable {
     }
 }
 
+enum AIProvider: String, Codable, CaseIterable, Identifiable {
+    case gemini = "gemini"
+    case deepseek = "deepseek"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .gemini: return "Gemini"
+        case .deepseek: return "DeepSeek"
+        }
+    }
+}
+
 struct AppSettings: Codable, Equatable {
+    var aiProvider: AIProvider = .gemini
     var geminiApiKey: String = ""
+    var deepseekApiKey: String = ""
     var deepgramApiKey: String = ""
     var geminiModel: String = "gemini-3.5-flash-lite"
+    var deepseekModel: String = "deepseek-chat"
+    var deepseekBaseUrl: String = "https://api.deepseek.com/v1"
     var speechEngineMode: SpeechEngineMode = .autoHybrid
     var whisperModelVariant: String = "openai_whisper-base"
     var aiAutoPolish: Bool = true
     var preferOnDeviceSpeech: Bool = true
     var fontSizeLevel: Int = 1 // 0=小, 1=中, 2=大
+
+    var activeAiKey: String {
+        let raw = aiProvider == .deepseek ? deepseekApiKey : geminiApiKey
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var activeAiModel: String {
+        aiProvider == .deepseek ? deepseekModel : geminiModel
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        aiProvider = try c.decodeIfPresent(AIProvider.self, forKey: .aiProvider) ?? .gemini
+        geminiApiKey = try c.decodeIfPresent(String.self, forKey: .geminiApiKey) ?? ""
+        deepseekApiKey = try c.decodeIfPresent(String.self, forKey: .deepseekApiKey) ?? ""
+        deepgramApiKey = try c.decodeIfPresent(String.self, forKey: .deepgramApiKey) ?? ""
+        geminiModel = try c.decodeIfPresent(String.self, forKey: .geminiModel) ?? "gemini-3.5-flash-lite"
+        deepseekModel = try c.decodeIfPresent(String.self, forKey: .deepseekModel) ?? "deepseek-chat"
+        deepseekBaseUrl = try c.decodeIfPresent(String.self, forKey: .deepseekBaseUrl) ?? "https://api.deepseek.com/v1"
+        speechEngineMode = try c.decodeIfPresent(SpeechEngineMode.self, forKey: .speechEngineMode) ?? .autoHybrid
+        whisperModelVariant = try c.decodeIfPresent(String.self, forKey: .whisperModelVariant) ?? "openai_whisper-base"
+        aiAutoPolish = try c.decodeIfPresent(Bool.self, forKey: .aiAutoPolish) ?? true
+        preferOnDeviceSpeech = try c.decodeIfPresent(Bool.self, forKey: .preferOnDeviceSpeech) ?? true
+        fontSizeLevel = try c.decodeIfPresent(Int.self, forKey: .fontSizeLevel) ?? 1
+    }
 }

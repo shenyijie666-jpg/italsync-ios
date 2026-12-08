@@ -1,49 +1,50 @@
 import Foundation
 
-/// Gemini AI Engine for:
-/// 1. Pass-2 Context-Aware Natural Translation Polish (with active Italian Glossary)
-/// 2. LecSync-style Structured Lecture Notes (Summary, Outline, Key Terms, Review Questions)
-/// 3. AI Classroom Q&A Tutor
-/// 4. AI Speaker Diarization (发言人 1 / 发言人 2)
+/// Unified AI Engine supporting BOTH Google Gemini & DeepSeek (OpenAI-compatible)
+/// 1. Real-time SSE Streaming Translation (fastPreview & context-aware polish)
+/// 2. Structured Lecture Notes (Summary, Outline, Key Terms, Review Questions)
+/// 3. AI Classroom Q&A Tutor & Speaker Diarization
 enum GeminiService {
-    private static let base = "https://generativelanguage.googleapis.com/v1beta/models"
+    private static let geminiBase = "https://generativelanguage.googleapis.com/v1beta/models"
+    private static let defaultDeepSeekBase = "https://api.deepseek.com/v1"
 
-    static func testConnection(apiKey: String, model: String) async throws -> String {
+    private static func resolveChatCompletionsURL(_ baseUrl: String) -> URL? {
+        var trimmed = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { trimmed = defaultDeepSeekBase }
+        while trimmed.hasSuffix("/") { trimmed.removeLast() }
+        if trimmed.hasSuffix("/chat/completions") {
+            return URL(string: trimmed)
+        }
+        return URL(string: "\(trimmed)/chat/completions")
+    }
+
+    static func testConnection(
+        apiKey: String,
+        model: String,
+        provider: AIProvider = .gemini,
+        baseUrl: String = "https://api.deepseek.com/v1"
+    ) async throws -> String {
+        if provider == .deepseek {
+            let text = try await requestDeepSeekText(
+                apiKey: apiKey,
+                model: model,
+                baseUrl: baseUrl,
+                messages: [["role": "user", "content": "Say Ciao! in 2 words."]],
+                temperature: 0.1,
+                maxTokens: 20,
+                jsonMode: false
+            )
+            return text.isEmpty ? "OK" : text
+        }
         let body: [String: Any] = [
             "contents": [["role": "user", "parts": [["text": "Say Ciao! in 2 words."]]]],
             "generationConfig": ["maxOutputTokens": 20]
         ]
-        let text = try await requestText(apiKey: apiKey, model: model, body: body)
+        let text = try await requestGeminiText(apiKey: apiKey, model: model, body: body)
         return text.isEmpty ? "OK" : text
     }
 
-    static func polishTranslation(
-        apiKey: String,
-        model: String,
-        original: String,
-        direction: DirectionMode,
-        glossary: [GlossaryItem],
-        recentContext: String
-    ) async throws -> String {
-        let dirDesc = direction == .zhToIt
-            ? "将以下中文精准、地道地翻译成意大利语"
-            : "将以下意大利语精准、流畅地翻译成自然简体中文（适合中国留学生阅读，去除机翻腔）"
-
-        let glossHint = glossary.isEmpty
-            ? ""
-            : "\n专业术语词表（必须优先使用）：" + glossary.prefix(30).map { "\($0.italian)=\($0.chinese)" }.joined(separator: "; ")
-
-        let ctxHint = recentContext.isEmpty ? "" : "\n前文语境：\(recentContext)"
-        let prompt = "\(dirDesc)。只输出译文，不要引号或解释。\(glossHint)\(ctxHint)\n原文：\(original)"
-
-        let body: [String: Any] = [
-            "contents": [["role": "user", "parts": [["text": prompt]]]],
-            "generationConfig": ["temperature": 0.1, "maxOutputTokens": 256]
-        ]
-        return try await requestText(apiKey: apiKey, model: model, body: body)
-    }
-
-    /// Real-time SSE Streaming Gemini Translation (0.3s first token, live word-by-word!)
+    /// Real-time SSE Streaming Translation (works identically on Gemini & DeepSeek!)
     static func streamTranslate(
         apiKey: String,
         model: String,
@@ -51,28 +52,46 @@ enum GeminiService {
         direction: DirectionMode,
         glossary: [GlossaryItem],
         recentContext: String,
+        fastPreview: Bool = false,
+        provider: AIProvider = .gemini,
+        baseUrl: String = "https://api.deepseek.com/v1",
         onToken: @escaping @MainActor (String) -> Void
     ) async throws -> String {
-        let dirDesc = direction == .zhToIt
-            ? "将以下中文精准、地道地翻译成意大利语"
-            : "将以下意大利语精准、流畅地翻译成自然简体中文（去除机翻腔）"
+        let sysPrompt: String
+        if fastPreview {
+            let glossHint = glossary.isEmpty
+                ? ""
+                : " 术语参考：" + glossary.prefix(15).map { "\($0.italian)=\($0.chinese)" }.joined(separator: "; ") + "。"
+            let ctxHint = recentContext.isEmpty ? "" : " 前文语境（不要重复翻译）：\(recentContext)。"
+            sysPrompt = direction == .zhToIt
+                ? "把这段实时中文语音片段直接翻译成自然意大利语，只输出译文，不要解释。\(glossHint)\(ctxHint)"
+                : "把这段意大利语实时语音片段直接翻译成自然简体中文，结合前文语境顺畅表达，若是半句话直接译出对应半句，只输出纯译文，不要解释或引号。\(glossHint)\(ctxHint)"
+        } else {
+            sysPrompt = buildLivePrompt(direction: direction, glossary: glossary, recentContext: recentContext)
+        }
 
-        let glossHint = glossary.isEmpty
-            ? ""
-            : "\n术语参考：" + glossary.prefix(20).map { "\($0.italian)=\($0.chinese)" }.joined(separator: "; ")
-
-        let ctxHint = recentContext.isEmpty ? "" : "\n前文：\(recentContext)"
-        let prompt = "\(dirDesc)。只输出译文，不要引号或解释。\(glossHint)\(ctxHint)\n原文：\(original)"
+        if provider == .deepseek {
+            return try await streamDeepSeek(
+                apiKey: apiKey,
+                model: model,
+                baseUrl: baseUrl,
+                systemPrompt: sysPrompt,
+                userText: original,
+                maxTokens: fastPreview ? 128 : 300,
+                onToken: onToken
+            )
+        }
 
         let encodedModel = model.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? model
         let encodedKey = apiKey.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? apiKey
-        guard let url = URL(string: "\(base)/\(encodedModel):streamGenerateContent?alt=sse&key=\(encodedKey)") else {
-            throw NSError(domain: "Gemini", code: -1, userInfo: [NSLocalizedDescriptionKey: "无效地址"])
+        guard let url = URL(string: "\(geminiBase)/\(encodedModel):streamGenerateContent?alt=sse&key=\(encodedKey)") else {
+            throw NSError(domain: "AI", code: -1, userInfo: [NSLocalizedDescriptionKey: "无效地址"])
         }
 
         let body: [String: Any] = [
-            "contents": [["role": "user", "parts": [["text": prompt]]]],
-            "generationConfig": ["temperature": 0.1, "maxOutputTokens": 256]
+            "system_instruction": ["parts": [["text": sysPrompt]]],
+            "contents": [["role": "user", "parts": [["text": original]]]],
+            "generationConfig": ["temperature": 0.15, "maxOutputTokens": fastPreview ? 128 : 300]
         ]
 
         var req = URLRequest(url: url)
@@ -84,7 +103,7 @@ enum GeminiService {
         let (bytes, response) = try await URLSession.shared.bytes(for: req)
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(code) else {
-            throw NSError(domain: "Gemini", code: code, userInfo: [NSLocalizedDescriptionKey: "Gemini 流式翻译错误 (\(code))"])
+            throw NSError(domain: "AI", code: code, userInfo: [NSLocalizedDescriptionKey: "Gemini 流式翻译错误 (\(code))"])
         }
 
         var full = ""
@@ -111,12 +130,99 @@ enum GeminiService {
         return full.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private static func streamDeepSeek(
+        apiKey: String,
+        model: String,
+        baseUrl: String,
+        systemPrompt: String,
+        userText: String,
+        maxTokens: Int,
+        onToken: @escaping @MainActor (String) -> Void
+    ) async throws -> String {
+        guard let url = resolveChatCompletionsURL(baseUrl) else {
+            throw NSError(domain: "DeepSeek", code: -1, userInfo: [NSLocalizedDescriptionKey: "无效接口地址"])
+        }
+
+        let body: [String: Any] = [
+            "model": model,
+            "stream": true,
+            "temperature": 0.15,
+            "max_tokens": maxTokens,
+            "messages": [
+                ["role": "system", "content": systemPrompt],
+                ["role": "user", "content": userText]
+            ]
+        ]
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(apiKey.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        req.timeoutInterval = 15
+
+        let (bytes, response) = try await URLSession.shared.bytes(for: req)
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(code) else {
+            throw NSError(domain: "DeepSeek", code: code, userInfo: [NSLocalizedDescriptionKey: "DeepSeek 流式翻译错误 (\(code))"])
+        }
+
+        var full = ""
+        for try await line in bytes.lines {
+            if Task.isCancelled { break }
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.hasPrefix("data:") else { continue }
+            let jsonStr = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !jsonStr.isEmpty, jsonStr != "[DONE]",
+                  let data = jsonStr.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let choices = obj["choices"] as? [[String: Any]],
+                  let deltaObj = choices.first?["delta"] as? [String: Any],
+                  let delta = deltaObj["content"] as? String,
+                  !delta.isEmpty else { continue }
+
+            full += delta
+            let snapshot = full.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !snapshot.isEmpty {
+                await onToken(snapshot)
+            }
+        }
+        return full.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func buildLivePrompt(
+        direction: DirectionMode,
+        glossary: [GlossaryItem],
+        recentContext: String
+    ) -> String {
+        let dirDesc = direction == .zhToIt
+            ? "将用户的中文实时发言地道、自然地口译成意大利语。"
+            : "将用户的意大利语实时发言口译成自然流畅的简体中文（彻底去除机翻腔）。"
+
+        let glossHint = glossary.isEmpty
+            ? ""
+            : "\n【专业术语表（必须优先使用）】：\n" + glossary.prefix(25).map { "\($0.italian)=\($0.chinese)" }.joined(separator: "; ")
+
+        let ctxHint = recentContext.isEmpty ? "" : "\n【前文参考（仅用于理解语境与衔接，绝对禁止重复翻译前文内容）】：\n\(recentContext)"
+
+        return """
+        你是一名顶级的同声传译专家（对标 LecSync 风格）。\(dirDesc)
+        请严格遵守以下原则：
+        1. 贴合人的语气与停顿：准确传达说话人的口吻、情绪和自然停顿（例如 Eh 译作“嗯”，Quindi 译作“所以”，自我修正或强调停顿可用“——”自然过渡）。
+        2. 按人类逻辑重组表达：自动揉顺口语中的卡顿、无意义重复和意大利语倒装语序，按地道中文的思维逻辑呈现，不要逐字死板直译。
+        3. 若输入是不完整的半句话，请顺着语境直接译出对应半句，绝对不要输出任何报错、语法点评或解释。
+        4. 只翻译当前原文，绝对不要重复翻译【前文参考】里的内容；只输出纯译文，不加引号或前缀。\(glossHint)\(ctxHint)
+        """
+    }
+
     static func generateLectureNotes(
         apiKey: String,
         model: String,
         title: String,
         segments: [TranscriptSegment],
-        glossary: [GlossaryItem]
+        glossary: [GlossaryItem],
+        provider: AIProvider = .gemini,
+        baseUrl: String = "https://api.deepseek.com/v1"
     ) async throws -> LectureNotes {
         let transcript = segments.enumerated().map { idx, s in
             "\(idx + 1). [原文] \(s.original)\n   [译文] \(s.translation)"
@@ -131,25 +237,42 @@ enum GeminiService {
         课堂实录：
         \(transcript)
 
-        请严格输出 JSON，包含：
+        请严格输出 JSON 对象，包含：
         - summary: 2~4句中文核心总结
-        - outline: 数组，每项含 title 和 bullets(数组)
+        - outline: 数组，每项含 title 和 bullets(字符串数组)
         - keyTerms: 数组，每项含 italian, chinese, explanation
         - reviewQuestions: 字符串数组（3~5道复习思考题）
         """
 
-        let body: [String: Any] = [
-            "contents": [["role": "user", "parts": [["text": prompt]]]],
-            "generationConfig": [
-                "temperature": 0.3,
-                "responseMimeType": "application/json"
+        let raw: String
+        if provider == .deepseek {
+            raw = try await requestDeepSeekText(
+                apiKey: apiKey,
+                model: model,
+                baseUrl: baseUrl,
+                messages: [
+                    ["role": "system", "content": "你只输出合法的 JSON 对象，不要输出 Markdown 代码块。"],
+                    ["role": "user", "content": prompt]
+                ],
+                temperature: 0.3,
+                maxTokens: 2048,
+                jsonMode: true
+            )
+        } else {
+            let body: [String: Any] = [
+                "contents": [["role": "user", "parts": [["text": prompt]]]],
+                "generationConfig": [
+                    "temperature": 0.3,
+                    "responseMimeType": "application/json"
+                ]
             ]
-        ]
+            raw = try await requestGeminiText(apiKey: apiKey, model: model, body: body)
+        }
 
-        let raw = try await requestText(apiKey: apiKey, model: model, body: body)
-        guard let data = raw.data(using: .utf8),
+        let cleaned = stripMarkdownCodeFences(raw)
+        guard let data = cleaned.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw NSError(domain: "Gemini", code: -1, userInfo: [NSLocalizedDescriptionKey: "解析笔记 JSON 失败"])
+            throw NSError(domain: "AI", code: -1, userInfo: [NSLocalizedDescriptionKey: "解析笔记 JSON 失败"])
         }
 
         let summary = (json["summary"] as? String) ?? "暂无总结"
@@ -179,7 +302,9 @@ enum GeminiService {
         title: String,
         segments: [TranscriptSegment],
         history: [ChatMessage],
-        question: String
+        question: String,
+        provider: AIProvider = .gemini,
+        baseUrl: String = "https://api.deepseek.com/v1"
     ) async throws -> String {
         let transcript = segments.suffix(60).map { "原文: \($0.original) | 译文: \($0.translation)" }.joined(separator: "\n")
         let sys = """
@@ -190,6 +315,23 @@ enum GeminiService {
         【课堂实录】
         \(transcript.isEmpty ? "（当前暂无实录，请直接作为意大利语助教回答）" : transcript)
         """
+
+        if provider == .deepseek {
+            var msgs: [[String: Any]] = [["role": "system", "content": sys]]
+            for m in history.suffix(8) {
+                msgs.append(["role": m.isUser ? "user" : "assistant", "content": m.content])
+            }
+            msgs.append(["role": "user", "content": question])
+            return try await requestDeepSeekText(
+                apiKey: apiKey,
+                model: model,
+                baseUrl: baseUrl,
+                messages: msgs,
+                temperature: 0.4,
+                maxTokens: 1024,
+                jsonMode: false
+            )
+        }
 
         var contents: [[String: Any]] = history.suffix(8).map { msg in
             [
@@ -204,13 +346,15 @@ enum GeminiService {
             "contents": contents,
             "generationConfig": ["temperature": 0.4]
         ]
-        return try await requestText(apiKey: apiKey, model: model, body: body)
+        return try await requestGeminiText(apiKey: apiKey, model: model, body: body)
     }
 
     static func assignSpeakers(
         apiKey: String,
         model: String,
-        segments: [TranscriptSegment]
+        segments: [TranscriptSegment],
+        provider: AIProvider = .gemini,
+        baseUrl: String = "https://api.deepseek.com/v1"
     ) async throws -> [UUID: Int] {
         guard !segments.isEmpty else { return [:] }
         let numbered = segments.enumerated().map { i, s in "[\(i)] \(s.original) (\(s.translation))" }.joined(separator: "\n")
@@ -221,16 +365,33 @@ enum GeminiService {
         \(numbered)
         """
 
-        let body: [String: Any] = [
-            "contents": [["role": "user", "parts": [["text": prompt]]]],
-            "generationConfig": [
-                "temperature": 0.1,
-                "responseMimeType": "application/json"
+        let raw: String
+        if provider == .deepseek {
+            raw = try await requestDeepSeekText(
+                apiKey: apiKey,
+                model: model,
+                baseUrl: baseUrl,
+                messages: [
+                    ["role": "system", "content": "你只输出合法的 JSON 对象。"],
+                    ["role": "user", "content": prompt]
+                ],
+                temperature: 0.1,
+                maxTokens: 1024,
+                jsonMode: true
+            )
+        } else {
+            let body: [String: Any] = [
+                "contents": [["role": "user", "parts": [["text": prompt]]]],
+                "generationConfig": [
+                    "temperature": 0.1,
+                    "responseMimeType": "application/json"
+                ]
             ]
-        ]
+            raw = try await requestGeminiText(apiKey: apiKey, model: model, body: body)
+        }
 
-        let raw = try await requestText(apiKey: apiKey, model: model, body: body)
-        guard let data = raw.data(using: .utf8),
+        let cleaned = stripMarkdownCodeFences(raw)
+        guard let data = cleaned.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let list = json["assignments"] as? [[String: Any]] else {
             return [:]
@@ -247,10 +408,69 @@ enum GeminiService {
         return map
     }
 
-    private static func requestText(apiKey: String, model: String, body: [String: Any]) async throws -> String {
+    private static func stripMarkdownCodeFences(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasPrefix("```") {
+            if let nl = s.firstIndex(of: "\n") {
+                s = String(s[s.index(after: nl)...])
+            }
+            if s.hasSuffix("```") {
+                s = String(s.dropLast(3))
+            }
+        }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func requestDeepSeekText(
+        apiKey: String,
+        model: String,
+        baseUrl: String,
+        messages: [[String: Any]],
+        temperature: Double,
+        maxTokens: Int,
+        jsonMode: Bool
+    ) async throws -> String {
+        guard let url = resolveChatCompletionsURL(baseUrl) else {
+            throw NSError(domain: "DeepSeek", code: -1, userInfo: [NSLocalizedDescriptionKey: "无效接口地址"])
+        }
+
+        var body: [String: Any] = [
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": maxTokens,
+            "stream": false
+        ]
+        if jsonMode {
+            body["response_format"] = ["type": "json_object"]
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(apiKey.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(code) else {
+            let errBody = String(data: data, encoding: .utf8) ?? ""
+            throw NSError(domain: "DeepSeek", code: code, userInfo: [NSLocalizedDescriptionKey: "DeepSeek 错误 (\(code)): \(String(errBody.prefix(160)))"])
+        }
+
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let choices = obj["choices"] as? [[String: Any]],
+           let msg = choices.first?["message"] as? [String: Any],
+           let text = msg["content"] as? String {
+            return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return ""
+    }
+
+    private static func requestGeminiText(apiKey: String, model: String, body: [String: Any]) async throws -> String {
         let encodedModel = model.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? model
         let encodedKey = apiKey.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? apiKey
-        guard let url = URL(string: "\(base)/\(encodedModel):generateContent?key=\(encodedKey)") else {
+        guard let url = URL(string: "\(geminiBase)/\(encodedModel):generateContent?key=\(encodedKey)") else {
             throw NSError(domain: "Gemini", code: -1, userInfo: [NSLocalizedDescriptionKey: "无效的 API 地址"])
         }
 

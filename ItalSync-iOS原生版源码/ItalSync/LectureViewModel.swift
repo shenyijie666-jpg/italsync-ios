@@ -46,9 +46,16 @@ final class LectureViewModel: ObservableObject {
     private var pendingFinalJobs: [(UUID, String)] = []
     private var wakeContinuation: AsyncStream<Void>.Continuation?
     private var isTranslationLoopActive = false
-    private var lastInterimPushAt = Date.distantPast
-    private var lastLiveAiInterimAt = Date.distantPast
-    private var liveAiInterimTask: Task<Void, Never>? = nil
+
+    // Route A: Non-blocking Deepgram -> Real-time Gemini Interim & Final Pipeline
+    private var activeUtteranceId: UUID? = nil
+    private var activeUtteranceStartSec: Int? = nil
+    private var interimRevision: Int = 0
+    private var interimGeminiAppliedRevision: Int = 0
+    private var interimGeminiTask: Task<Void, Never>? = nil
+    private var interimThrottleTimer: Timer? = nil
+    private var lastInterimGeminiAt: Date = .distantPast
+    private var latestInterimTextForGemini: String = ""
 
     private let sessionsKey = "italsync_native_sessions_v1"
     private let settingsKey = "italsync_native_settings_v1"
@@ -141,7 +148,6 @@ final class LectureViewModel: ObservableObject {
     }
 
     /// Zero-backlog translation loop inside SwiftUI's `.translationTask(vm.translationConfig)`
-    /// Creates a FRESH AsyncStream every time `.translationTask` starts so restarts never break!
     func runNativeTranslationLoop(session: TranslationSession) async {
         let (stream, continuation) = AsyncStream<Void>.makeStream()
         self.wakeContinuation?.finish()
@@ -156,7 +162,6 @@ final class LectureViewModel: ObservableObject {
             await checkOfflinePacksStatus()
         }
 
-        // Immediately wake if any text arrived while prepareTranslation was running
         if pendingInterimText != nil || !pendingFinalJobs.isEmpty {
             continuation.yield(())
         }
@@ -164,13 +169,16 @@ final class LectureViewModel: ObservableObject {
         for await _ in stream {
             if Task.isCancelled { break }
             while !Task.isCancelled {
-                let nextFinal: (UUID, String)? = pendingFinalJobs.isEmpty ? nil : pendingFinalJobs.removeFirst()
-                let nextInterim: String? = nextFinal == nil ? pendingInterimText : nil
-                if nextFinal == nil {
+                // 实时预览最高优先级：永远先翻译当前正在说的每个新词，不被后台定稿排队挡住！
+                let nextInterim: String? = pendingInterimText
+                if nextInterim != nil {
                     pendingInterimText = nil
                 }
+                let nextFinal: (UUID, String)? = (nextInterim == nil && !pendingFinalJobs.isEmpty)
+                    ? pendingFinalJobs.removeFirst()
+                    : nil
 
-                guard let textToTranslate = (nextFinal?.1 ?? nextInterim)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                guard let textToTranslate = (nextInterim ?? nextFinal?.1)?.trimmingCharacters(in: .whitespacesAndNewlines),
                       !textToTranslate.isEmpty else {
                     break
                 }
@@ -186,20 +194,19 @@ final class LectureViewModel: ObservableObject {
                         let response = try await session.translate(textToTranslate)
                         translated = response.targetText
                     } catch {
-                        // Fallback to fast online translation if Apple offline pack isn't downloaded yet
                         translated = (await Self.fallbackFastTranslate(text: textToTranslate, direction: dir)) ?? textToTranslate
                     }
                 }
 
                 if let (segId, _) = nextFinal {
-                    // Only overwrite with offline translation if Gemini hasn't already started polishing this segment
-                    updateSegment(segId) { seg in
+                    updateSegment(segId, persist: true) { seg in
                         if !seg.isAiPolished {
                             seg.translation = translated
                         }
                     }
                 } else {
-                    if !interimOriginal.isEmpty {
+                    // Only apply local offline draft if Gemini hasn't already translated the latest revision
+                    if !interimOriginal.isEmpty && interimGeminiAppliedRevision < interimRevision {
                         interimTranslation = translated
                     }
                 }
@@ -227,9 +234,32 @@ final class LectureViewModel: ObservableObject {
         return nil
     }
 
+    private func enqueueOfflineFallback(segmentId: UUID, text: String) {
+        self.pendingFinalJobs.append((segmentId, text))
+        if self.isTranslationLoopActive {
+            self.wakeContinuation?.yield(())
+        } else {
+            let dir = self.activeSession.direction
+            Task {
+                if let fallback = await Self.fallbackFastTranslate(text: text, direction: dir) {
+                    self.updateSegment(segmentId, persist: true) { seg in
+                        if !seg.isAiPolished { seg.translation = fallback }
+                    }
+                }
+                self.refreshTranslationConfig()
+            }
+        }
+    }
+
     private func runStreamingGeminiPolish(segmentId: UUID, original: String) async {
-        let key = settings.geminiApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else { return }
+        let key = settings.activeAiKey
+        let provider = settings.aiProvider
+        let model = settings.activeAiModel
+        let baseUrl = settings.deepseekBaseUrl
+        guard !key.isEmpty else {
+            enqueueOfflineFallback(segmentId: segmentId, text: original)
+            return
+        }
         let items = activeGlossary?.items ?? []
         let dir = activeSession.direction
         let prevCtx = activeSession.segments.suffix(3).dropLast().map(\.original).joined(separator: " ")
@@ -237,25 +267,102 @@ final class LectureViewModel: ObservableObject {
         do {
             let finalPolished = try await GeminiService.streamTranslate(
                 apiKey: key,
-                model: settings.geminiModel,
+                model: model,
                 original: original,
                 direction: dir,
                 glossary: items,
-                recentContext: prevCtx
+                recentContext: prevCtx,
+                provider: provider,
+                baseUrl: baseUrl
             ) { [weak self] partial in
-                self?.updateSegment(segmentId) { seg in
+                self?.updateSegment(segmentId, persist: false) { seg in
                     seg.translation = partial
                     seg.isAiPolished = true
                 }
             }
             if !finalPolished.isEmpty {
-                updateSegment(segmentId) { seg in
+                updateSegment(segmentId, persist: true) { seg in
                     seg.translation = finalPolished
                     seg.isAiPolished = true
                 }
+            } else {
+                enqueueOfflineFallback(segmentId: segmentId, text: original)
             }
         } catch {
-            // Keep fast Apple offline translation cleanly if Gemini is offline/busy
+            enqueueOfflineFallback(segmentId: segmentId, text: original)
+        }
+    }
+
+    private func scheduleRealtimeGeminiInterim(text: String, utteranceId: UUID, revision: Int) {
+        let key = settings.activeAiKey
+        guard settings.aiAutoPolish, !key.isEmpty, text.count >= 4 else { return }
+
+        latestInterimTextForGemini = text
+        let elapsed = Date().timeIntervalSince(lastInterimGeminiAt)
+        let minInterval: TimeInterval = 0.45
+
+        if elapsed >= minInterval {
+            interimThrottleTimer?.invalidate()
+            interimThrottleTimer = nil
+            launchGeminiInterimTask(text: text, utteranceId: utteranceId, revision: revision)
+        } else if interimThrottleTimer == nil {
+            let wait = max(0.1, minInterval - elapsed)
+            interimThrottleTimer = Timer.scheduledTimer(withTimeInterval: wait, repeats: false) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.interimThrottleTimer = nil
+                    guard let curUid = self.activeUtteranceId,
+                          !self.latestInterimTextForGemini.isEmpty else { return }
+                    self.launchGeminiInterimTask(
+                        text: self.latestInterimTextForGemini,
+                        utteranceId: curUid,
+                        revision: self.interimRevision
+                    )
+                }
+            }
+        }
+    }
+
+    private func launchGeminiInterimTask(text: String, utteranceId: UUID, revision: Int) {
+        let key = settings.activeAiKey
+        guard !key.isEmpty else { return }
+
+        // Cancel any stale in-flight interim request so Deepgram corrections always win
+        interimGeminiTask?.cancel()
+        lastInterimGeminiAt = Date()
+
+        let provider = settings.aiProvider
+        let model = settings.activeAiModel
+        let baseUrl = settings.deepseekBaseUrl
+        let dir = activeSession.direction
+        let items = activeGlossary?.items ?? []
+        let prevCtx = activeSession.segments.suffix(2).map(\.original).joined(separator: " ")
+
+        interimGeminiTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                _ = try await GeminiService.streamTranslate(
+                    apiKey: key,
+                    model: model,
+                    original: text,
+                    direction: dir,
+                    glossary: items,
+                    recentContext: prevCtx,
+                    fastPreview: true,
+                    provider: provider,
+                    baseUrl: baseUrl
+                ) { [weak self] partial in
+                    guard let self else { return }
+                    // Strictly verify utteranceId & revision so late stale responses never overwrite newer text!
+                    guard self.activeUtteranceId == utteranceId,
+                          self.interimRevision == revision,
+                          !self.interimOriginal.isEmpty else { return }
+                    self.interimGeminiAppliedRevision = revision
+                    self.interimTranslation = partial
+                }
+            } catch {
+                // Silent fallback: keep local offline translation cleanly if Gemini is busy or offline
+            }
         }
     }
 
@@ -271,81 +378,73 @@ final class LectureViewModel: ObservableObject {
         }
         hybridSpeech.onInterim = { [weak self] text in
             guard let self else { return }
+            // 1. Non-blocking: immediately display Deepgram's Italian text (0ms wait!)
+            if self.activeUtteranceId == nil {
+                self.activeUtteranceId = UUID()
+                self.activeUtteranceStartSec = Int(Date().timeIntervalSince(self.startTime)) + self.baseElapsed
+                self.interimGeminiAppliedRevision = 0
+            }
+            self.interimRevision += 1
             self.interimOriginal = text
-            let now = Date()
-            if now.timeIntervalSince(self.lastInterimPushAt) >= 0.18 {
-                self.lastInterimPushAt = now
-                self.pendingInterimText = text
-                self.wakeContinuation?.yield(())
+
+            // 2. Immediately wake Gemini real-time streaming translation on interim text
+            if let uid = self.activeUtteranceId {
+                self.scheduleRealtimeGeminiInterim(text: text, utteranceId: uid, revision: self.interimRevision)
             }
 
-            // Live real-time AI streaming translation during speech (throttled to 1.4s to stay rate-safe)
-            let key = self.settings.geminiApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            if self.settings.aiAutoPolish && !key.isEmpty && text.count >= 18 && now.timeIntervalSince(self.lastLiveAiInterimAt) >= 1.4 {
-                self.lastLiveAiInterimAt = now
-                self.liveAiInterimTask?.cancel()
-                let items = self.activeGlossary?.items ?? []
-                let dir = self.activeSession.direction
-                let model = self.settings.geminiModel
-                let prevCtx = self.activeSession.segments.suffix(2).map(\.original).joined(separator: " ")
-                self.liveAiInterimTask = Task { [weak self] in
-                    _ = try? await GeminiService.streamTranslate(
-                        apiKey: key,
-                        model: model,
-                        original: text,
-                        direction: dir,
-                        glossary: items,
-                        recentContext: prevCtx
-                    ) { [weak self] partial in
-                        guard let self, !self.interimOriginal.isEmpty else { return }
-                        self.interimTranslation = partial
-                    }
-                }
-            }
+            // 3. Keep local Apple offline translation warm as instant 0.05s fallback
+            self.pendingInterimText = text
+            self.wakeContinuation?.yield(())
         }
         hybridSpeech.onFinal = { [weak self] finalText in
             guard let self else { return }
-            self.liveAiInterimTask?.cancel()
-            self.liveAiInterimTask = nil
 
-            let sec = Int(Date().timeIntervalSince(self.startTime)) + self.baseElapsed
+            // Cancel any in-flight interim Gemini task for this utterance
+            self.interimThrottleTimer?.invalidate()
+            self.interimThrottleTimer = nil
+            self.interimGeminiTask?.cancel()
+            self.interimGeminiTask = nil
+            self.latestInterimTextForGemini = ""
+
+            let utteranceId = self.activeUtteranceId ?? UUID()
+            let startSec = self.activeUtteranceStartSec ?? (Int(Date().timeIntervalSince(self.startTime)) + self.baseElapsed)
             let items = self.activeGlossary?.items ?? []
             let matchedKw = OfflineGlossary.matchKeywords(in: finalText, items: items)
-            let draftTrans = self.interimTranslation.isEmpty ? "翻译中…" : self.interimTranslation
+            let draftTrans = self.interimTranslation.isEmpty ? "…" : self.interimTranslation
 
-            let seg = TranscriptSegment(
-                elapsedSec: sec,
-                original: finalText,
-                translation: draftTrans,
-                keywords: matchedKw
-            )
+            // Reset active interim slot immediately so next utterance starts cleanly
+            self.activeUtteranceId = nil
+            self.activeUtteranceStartSec = nil
             self.interimOriginal = ""
             self.interimTranslation = ""
             self.pendingInterimText = nil
 
+            // Deduplication guard: never create a duplicate row for the exact same utterance
+            let trimmedFinal = finalText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let last = self.sessions[self.activeSessionIndex].segments.last,
+               last.original.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(trimmedFinal) == .orderedSame {
+                return
+            }
+
+            let seg = TranscriptSegment(
+                id: utteranceId,
+                elapsedSec: startSec,
+                original: finalText,
+                translation: draftTrans,
+                keywords: matchedKw
+            )
+
             self.sessions[self.activeSessionIndex].segments.append(seg)
             self.saveAll()
-            self.pendingFinalJobs.append((seg.id, finalText))
 
-            // 0ms head-start: launch Gemini SSE streaming IMMEDIATELY in parallel with Apple offline!
-            if self.settings.aiAutoPolish && !self.settings.geminiApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && finalText.count >= 8 {
+            let key = self.settings.activeAiKey
+            if self.settings.aiAutoPolish && !key.isEmpty {
+                // Final context-aware Gemini streaming polish, updating this exact segment ID in place
                 Task {
                     await self.runStreamingGeminiPolish(segmentId: seg.id, original: finalText)
                 }
-            }
-
-            if self.isTranslationLoopActive {
-                self.wakeContinuation?.yield(())
             } else {
-                let dir = self.activeSession.direction
-                Task {
-                    if let fallback = await Self.fallbackFastTranslate(text: finalText, direction: dir) {
-                        self.updateSegment(seg.id) { seg in
-                            if !seg.isAiPolished { seg.translation = fallback }
-                        }
-                    }
-                    self.refreshTranslationConfig()
-                }
+                self.enqueueOfflineFallback(segmentId: seg.id, text: finalText)
             }
         }
     }
@@ -394,6 +493,13 @@ final class LectureViewModel: ObservableObject {
         guard isRecording else { return }
         timer?.invalidate()
         timer = nil
+        interimThrottleTimer?.invalidate()
+        interimThrottleTimer = nil
+        interimGeminiTask?.cancel()
+        interimGeminiTask = nil
+        latestInterimTextForGemini = ""
+        activeUtteranceId = nil
+        activeUtteranceStartSec = nil
         hybridSpeech.stop()
         isRecording = false
         interimOriginal = ""
@@ -475,9 +581,9 @@ final class LectureViewModel: ObservableObject {
     }
 
     func generateNotes() async {
-        let key = settings.geminiApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = settings.activeAiKey
         guard !key.isEmpty else {
-            errorBanner = "请先在右上角 ⚙️ 设置中填入 Gemini API Key，即可生成 AI 笔记。"
+            errorBanner = "请先在右上角 ⚙️ 设置中填入 \(settings.aiProvider.label) API Key，即可生成 AI 笔记。"
             return
         }
         guard !activeSession.segments.isEmpty else { return }
@@ -487,10 +593,12 @@ final class LectureViewModel: ObservableObject {
         do {
             let notes = try await GeminiService.generateLectureNotes(
                 apiKey: key,
-                model: settings.geminiModel,
+                model: settings.activeAiModel,
                 title: activeSession.title,
                 segments: activeSession.segments,
-                glossary: activeGlossary?.items ?? []
+                glossary: activeGlossary?.items ?? [],
+                provider: settings.aiProvider,
+                baseUrl: settings.deepseekBaseUrl
             )
             sessions[activeSessionIndex].notes = notes
             saveAll()
@@ -501,9 +609,9 @@ final class LectureViewModel: ObservableObject {
     }
 
     func askAssistant(_ question: String) async {
-        let key = settings.geminiApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = settings.activeAiKey
         guard !key.isEmpty else {
-            errorBanner = "请先在右上角 ⚙️ 设置中填入 Gemini API Key。"
+            errorBanner = "请先在右上角 ⚙️ 设置中填入 \(settings.aiProvider.label) API Key。"
             return
         }
         let q = question.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -517,11 +625,13 @@ final class LectureViewModel: ObservableObject {
         do {
             let reply = try await GeminiService.askAssistant(
                 apiKey: key,
-                model: settings.geminiModel,
+                model: settings.activeAiModel,
                 title: activeSession.title,
                 segments: activeSession.segments,
                 history: activeSession.chat.dropLast(),
-                question: q
+                question: q,
+                provider: settings.aiProvider,
+                baseUrl: settings.deepseekBaseUrl
             )
             sessions[activeSessionIndex].chat.append(ChatMessage(isUser: false, content: reply))
             saveAll()
@@ -534,9 +644,9 @@ final class LectureViewModel: ObservableObject {
     }
 
     func assignSpeakersAI() async {
-        let key = settings.geminiApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = settings.activeAiKey
         guard !key.isEmpty else {
-            errorBanner = "请先在 ⚙️ 设置中填入 Gemini API Key。"
+            errorBanner = "请先在 ⚙️ 设置中填入 \(settings.aiProvider.label) API Key。"
             return
         }
         guard !activeSession.segments.isEmpty else { return }
@@ -546,8 +656,10 @@ final class LectureViewModel: ObservableObject {
         do {
             let map = try await GeminiService.assignSpeakers(
                 apiKey: key,
-                model: settings.geminiModel,
-                segments: activeSession.segments
+                model: settings.activeAiModel,
+                segments: activeSession.segments,
+                provider: settings.aiProvider,
+                baseUrl: settings.deepseekBaseUrl
             )
             for idx in sessions[activeSessionIndex].segments.indices {
                 let id = sessions[activeSessionIndex].segments[idx].id
@@ -562,11 +674,13 @@ final class LectureViewModel: ObservableObject {
         isAssigningSpeakers = false
     }
 
-    private func updateSegment(_ id: UUID, mutate: (inout TranscriptSegment) -> Void) {
+    private func updateSegment(_ id: UUID, persist: Bool = true, mutate: (inout TranscriptSegment) -> Void) {
         for sessIdx in sessions.indices {
             if let segIdx = sessions[sessIdx].segments.firstIndex(where: { $0.id == id }) {
                 mutate(&sessions[sessIdx].segments[segIdx])
-                saveAll()
+                if persist {
+                    saveAll()
+                }
                 return
             }
         }

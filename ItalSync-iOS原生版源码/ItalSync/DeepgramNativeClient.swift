@@ -1,9 +1,9 @@
 import Foundation
 
-/// Thread-safe, batched native iOS WebSocket client for Deepgram Nova-2:
+/// Thread-safe, low-latency native iOS WebSocket client for Deepgram Nova-2:
 /// - Serializes all state & sends on a single DispatchQueue (zero data races)
-/// - Batches 16kHz PCM16 into ~200ms frames (6400 bytes, ~5 frames/sec)
-/// - Smart punctuation-aware segmentation (LecSync style)
+/// - Batches 16kHz PCM16 into ~75ms frames (2400 bytes) for LecSync-grade instant captioning
+/// - Smart punctuation-aware segmentation
 final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
     private let queue = DispatchQueue(label: "italsync.deepgram.serial")
     private var task: URLSessionWebSocketTask?
@@ -107,7 +107,8 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
 
     private func drainSendQueueLocked() {
         guard isConnected, !isSending, let wsTask = task else { return }
-        guard pendingAudio.count >= 6400 else { return }
+        // ~75ms at 16kHz 16-bit mono for ultra-low latency
+        guard pendingAudio.count >= 2400 else { return }
 
         let chunk = pendingAudio
         pendingAudio.removeAll(keepingCapacity: true)
@@ -249,13 +250,4 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             ws.sendPing { err in
                 ws.cancel(with: .normalClosure, reason: nil)
-                sess.invalidateAndCancel()
-                if let err {
-                    cont.resume(throwing: err)
-                } else {
-                    cont.resume(returning: ())
-                }
-            }
-        }
-    }
-}
+                sess

@@ -19,6 +19,8 @@ struct SettingsSheetView: View {
     ]
 
     private let deepseekModels = [
+        "deepseek-v4.1-flash",
+        "deepseek-v4-pro",
         "deepseek-chat",
         "deepseek-reasoner"
     ]
@@ -190,13 +192,19 @@ struct SettingsSheetView: View {
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
 
-                Picker("DeepSeek 模型", selection: $vm.settings.deepseekModel) {
-                    ForEach(deepseekModels, id: \.self) { m in
-                        Text(m).tag(m)
+                HStack {
+                    TextField("模型名称 (如 deepseek-chat)", text: $vm.settings.deepseekModel)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Menu("常用") {
+                        ForEach(deepseekModels, id: \.self) { m in
+                            Button(m) { vm.settings.deepseekModel = m }
+                        }
                     }
+                    .font(.caption)
                 }
 
-                Text("官网 Key 保持默认地址即可；如使用第三方中转/官转 Key，请将卖家提供的 Base URL 粘贴到上方接口地址栏。")
+                Text("官网 Key 保持默认地址和 deepseek-chat 即可；第三方中转/官转请在卖家网站的「模型」页复制准确模型名填到上方。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {

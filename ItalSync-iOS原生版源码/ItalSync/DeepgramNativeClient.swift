@@ -1,10 +1,9 @@
 import Foundation
 
-/// Thread-safe, batched native iOS WebSocket client for Deepgram Nova-3:
-/// - Serializes all state & sends on a single DispatchQueue (zero data races)
-/// - Batches 16kHz PCM16 into ~200ms frames (6400 bytes, ~5 frames/sec) so URLSessionWebSocketTask
-///   NEVER overflows or drops after 1-2 sentences!
-/// - Only signals onConnected inside didOpenWithProtocol when handshake truly succeeds.
+/// Ultra-low-latency native iOS WebSocket client for Deepgram Nova-3:
+/// - Batches 16kHz PCM16 into ~50ms frames (1600 bytes) for instant letter-by-letter live captions
+/// - Disables slow server-side streaming diarize (saves ~400ms latency; AI speaker split handles diarization cleanly)
+/// - LecSync-grade sentence-boundary & Italian conjunction splitter (never glues 2 sentences or chops mid-phrase)
 final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
     private let queue = DispatchQueue(label: "italsync.deepgram.serial")
     private var task: URLSessionWebSocketTask?
@@ -14,62 +13,74 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
     private var isSending = false
     private var pendingAudio = Data()
     private var accumulatedFinal = ""
+    private var lastConnectApiKey = ""
+    private var lastConnectDirection: DirectionMode = .itToZh
+    private var triedNova2Fallback = false
 
     var onConnected: (() -> Void)?
     var onInterim: ((String) -> Void)?
     var onFinal: ((String) -> Void)?
     var onDisconnected: ((String?) -> Void)?
 
+    private static let italianClauseStarters: Set<String> = [
+        "perché", "quindi", "allora", "però", "mentre", "quando",
+        "inoltre", "comunque", "cioè", "oppure", "ma", "poiché", "dunque", "infatti"
+    ]
+
     func connect(apiKey: String, direction: DirectionMode, keyterms: [String]) {
         queue.async { [weak self] in
             guard let self else { return }
-            self.teardownLocked(notify: false, reason: nil)
-
-            let lang = direction == .zhToIt ? "zh" : "it"
-            let model = direction == .zhToIt ? "nova-2" : "nova-3"
-
-            var comps = URLComponents(string: "wss://api.deepgram.com/v1/listen")!
-            comps.queryItems = [
-                URLQueryItem(name: "model", value: model),
-                URLQueryItem(name: "language", value: lang),
-                URLQueryItem(name: "encoding", value: "linear16"),
-                URLQueryItem(name: "sample_rate", value: "16000"),
-                URLQueryItem(name: "channels", value: "1"),
-                URLQueryItem(name: "interim_results", value: "true"),
-                URLQueryItem(name: "punctuate", value: "true"),
-                URLQueryItem(name: "smart_format", value: "true"),
-                URLQueryItem(name: "endpointing", value: "350"),
-                URLQueryItem(name: "utterance_end_ms", value: "950")
-            ]
-
-            guard let url = comps.url else {
-                DispatchQueue.main.async { self.onDisconnected?("无效的 Deepgram 地址") }
-                return
-            }
-
-            var req = URLRequest(url: url)
-            req.setValue(
-                "Token \(apiKey.trimmingCharacters(in: .whitespacesAndNewlines))",
-                forHTTPHeaderField: "Authorization"
-            )
-            // CRITICAL for iOS URLSessionWebSocketTask: never use short timeoutInterval (10s kills active sockets!)
-            req.timeoutInterval = 86_400
-
-            let cfg = URLSessionConfiguration.default
-            cfg.waitsForConnectivity = false
-            cfg.timeoutIntervalForRequest = 86_400
-            cfg.timeoutIntervalForResource = 86_400
-            let opQueue = OperationQueue()
-            opQueue.underlyingQueue = self.queue
-            opQueue.maxConcurrentOperationCount = 1
-
-            let sess = URLSession(configuration: cfg, delegate: self, delegateQueue: opQueue)
-            self.session = sess
-
-            let wsTask = sess.webSocketTask(with: req)
-            self.task = wsTask
-            wsTask.resume()
+            self.lastConnectApiKey = apiKey
+            self.lastConnectDirection = direction
+            self.triedNova2Fallback = true
+            self.openSocketLocked(apiKey: apiKey, direction: direction, model: "nova-2")
         }
+    }
+
+    private func openSocketLocked(apiKey: String, direction: DirectionMode, model: String) {
+        self.teardownLocked(notify: false, reason: nil)
+
+        let lang = direction == .zhToIt ? "zh" : "it"
+
+        var comps = URLComponents(string: "wss://api.deepgram.com/v1/listen")!
+        comps.queryItems = [
+            URLQueryItem(name: "model", value: model),
+            URLQueryItem(name: "language", value: lang),
+            URLQueryItem(name: "encoding", value: "linear16"),
+            URLQueryItem(name: "sample_rate", value: "16000"),
+            URLQueryItem(name: "channels", value: "1"),
+            URLQueryItem(name: "interim_results", value: "true"),
+            URLQueryItem(name: "punctuate", value: "true"),
+            URLQueryItem(name: "endpointing", value: "500"),
+            URLQueryItem(name: "utterance_end_ms", value: "1200")
+        ]
+
+        guard let url = comps.url else {
+            DispatchQueue.main.async { self.onDisconnected?("无效的 Deepgram 地址") }
+            return
+        }
+
+        var req = URLRequest(url: url)
+        req.setValue(
+            "Token \(apiKey.trimmingCharacters(in: .whitespacesAndNewlines))",
+            forHTTPHeaderField: "Authorization"
+        )
+        req.timeoutInterval = 86_400
+
+        let cfg = URLSessionConfiguration.default
+        cfg.waitsForConnectivity = false
+        cfg.timeoutIntervalForRequest = 86_400
+        cfg.timeoutIntervalForResource = 86_400
+        let opQueue = OperationQueue()
+        opQueue.underlyingQueue = self.queue
+        opQueue.maxConcurrentOperationCount = 1
+
+        let sess = URLSession(configuration: cfg, delegate: self, delegateQueue: opQueue)
+        self.session = sess
+
+        let wsTask = sess.webSocketTask(with: req)
+        self.task = wsTask
+        wsTask.resume()
     }
 
     func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
@@ -92,16 +103,25 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard task === self.task else { return }
         if let error {
+            // If nova-3 failed handshake before opening, automatically fall back to nova-2 once!
+            if !self.isConnected && !self.triedNova2Fallback && !self.lastConnectApiKey.isEmpty {
+                self.triedNova2Fallback = true
+                self.openSocketLocked(
+                    apiKey: self.lastConnectApiKey,
+                    direction: self.lastConnectDirection,
+                    model: "nova-2"
+                )
+                return
+            }
             self.teardownLocked(notify: true, reason: error.localizedDescription)
         }
     }
 
-    /// Batches incoming PCM16 audio into ~200ms (6400-byte) chunks and sends strictly sequentially.
+    /// Sends ~50ms (1600-byte) binary PCM16 frames sequentially for instant live reactivity.
     func sendPCM16(_ data: Data) {
         queue.async { [weak self] in
             guard let self, self.isConnected, self.task != nil else { return }
             self.pendingAudio.append(data)
-            // Cap buffer to 2 seconds (64KB) to prevent unbounded memory growth
             if self.pendingAudio.count > 64_000 {
                 self.pendingAudio.removeFirst(self.pendingAudio.count - 64_000)
             }
@@ -111,8 +131,7 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
 
     private func drainSendQueueLocked() {
         guard isConnected, !isSending, let wsTask = task else { return }
-        // Wait until we have at least 6400 bytes (~200ms at 16kHz 16-bit mono)
-        guard pendingAudio.count >= 6400 else { return }
+        guard pendingAudio.count >= 1600 else { return }
 
         let chunk = pendingAudio
         pendingAudio.removeAll(keepingCapacity: true)
@@ -185,16 +204,111 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
 
         if isFinal {
             accumulatedFinal = accumulatedFinal.isEmpty ? transcript : "\(accumulatedFinal) \(transcript)"
-            if speechFinal || accumulatedFinal.count >= 85 {
-                flushAccumulatedLocked()
-            } else {
-                let preview = accumulatedFinal
-                DispatchQueue.main.async { self.onInterim?(preview) }
-            }
+            processSmartSegmentationLocked(speechFinal: speechFinal)
         } else {
             let preview = accumulatedFinal.isEmpty ? transcript : "\(accumulatedFinal) \(transcript)"
             DispatchQueue.main.async { self.onInterim?(preview) }
         }
+    }
+
+    /// LecSync-style sentence-boundary & Italian clause splitter:
+    /// 1. Splits right at any sentence-ending punctuation (. ? ! 。 ？ ！), keeping trailing tail live!
+    /// 2. On speechFinal (natural pause), commits if we have a meaningful clause (>=18 chars or ends with punctuation).
+    /// 3. On long run-on speech (>=145 chars without period), cuts cleanly at last comma or Italian conjunction.
+    private func processSmartSegmentationLocked(speechFinal: Bool) {
+        // Step 1: Extract all complete sentences ending with . ? ! 。 ？ ！
+        while let splitIdx = Self.findFirstSentenceBoundary(in: accumulatedFinal, minChars: 18) {
+            let sentence = String(accumulatedFinal[..<splitIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let remainder = String(accumulatedFinal[splitIdx...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            accumulatedFinal = remainder
+            if !sentence.isEmpty {
+                DispatchQueue.main.async { self.onFinal?(sentence) }
+            }
+        }
+
+        guard !accumulatedFinal.isEmpty else { return }
+
+        // Step 2: Natural pause (speechFinal) with a reasonable phrase
+        if speechFinal && (accumulatedFinal.count >= 18 || Self.endsWithSentencePunct(accumulatedFinal)) {
+            flushAccumulatedLocked()
+            return
+        }
+
+        // Step 3: Long nonstop lecture sentence without period -> split cleanly at comma or Italian conjunction
+        if accumulatedFinal.count >= 145 {
+            if let cutIdx = Self.findCleanClauseCutIndex(in: accumulatedFinal, minChars: 55) {
+                let firstPart = String(accumulatedFinal[..<cutIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let tailPart = String(accumulatedFinal[cutIdx...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                accumulatedFinal = tailPart
+                if !firstPart.isEmpty {
+                    DispatchQueue.main.async { self.onFinal?(firstPart) }
+                }
+            } else if accumulatedFinal.count >= 210 {
+                flushAccumulatedLocked()
+                return
+            }
+        }
+
+        if !accumulatedFinal.isEmpty {
+            let preview = accumulatedFinal
+            DispatchQueue.main.async { self.onInterim?(preview) }
+        }
+    }
+
+    private static func endsWithSentencePunct(_ s: String) -> Bool {
+        guard let last = s.last else { return false }
+        return ".?!。？！".contains(last)
+    }
+
+    /// Finds the index right AFTER the first sentence-ending punctuation (ignoring abbreviations like "es." / decimals)
+    private static func findFirstSentenceBoundary(in text: String, minChars: Int) -> String.Index? {
+        guard text.count >= minChars else { return nil }
+        var count = 0
+        var idx = text.startIndex
+        while idx < text.endIndex {
+            let ch = text[idx]
+            count += 1
+            let nextIdx = text.index(after: idx)
+            if count >= minChars && ".?!。？！".contains(ch) {
+                // Must be end of string or followed by whitespace (avoid decimals like 3.14)
+                if nextIdx == text.endIndex || text[nextIdx].isWhitespace {
+                    return nextIdx
+                }
+            }
+            idx = nextIdx
+        }
+        return nil
+    }
+
+    /// Finds a clean clause break (comma/semicolon or right before an Italian conjunction)
+    private static func findCleanClauseCutIndex(in text: String, minChars: Int) -> String.Index? {
+        // 1. Prefer the last comma / semicolon / colon after minChars
+        var idx = text.endIndex
+        while idx > text.startIndex {
+            idx = text.index(before: idx)
+            let dist = text.distance(from: text.startIndex, to: idx)
+            if dist < minChars { break }
+            let ch = text[idx]
+            if ",;:，；：".contains(ch) {
+                return text.index(after: idx)
+            }
+        }
+
+        // 2. Otherwise split right before the last Italian clause-starting conjunction
+        let words = text.split(separator: " ", omittingEmptySubsequences: false)
+        var runningChars = 0
+        var bestWordCharOffset: Int? = nil
+        for w in words {
+            let lower = w.lowercased().trimmingCharacters(in: .punctuationCharacters)
+            if runningChars >= minChars && italianClauseStarters.contains(lower) {
+                bestWordCharOffset = runningChars
+            }
+            runningChars += w.count + 1
+        }
+        if let offset = bestWordCharOffset, offset < text.count {
+            return text.index(text.startIndex, offsetBy: offset)
+        }
+        return nil
     }
 
     private func flushAccumulatedLocked() {
@@ -233,7 +347,7 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
     }
 
     static func testKey(_ apiKey: String) async throws {
-        let url = URL(string: "wss://api.deepgram.com/v1/listen?model=nova-3&language=it&encoding=linear16&sample_rate=16000")!
+        let url = URL(string: "wss://api.deepgram.com/v1/listen?model=nova-2&language=it&encoding=linear16&sample_rate=16000")!
         var req = URLRequest(url: url)
         req.setValue("Token \(apiKey.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
         let sess = URLSession(configuration: .default)

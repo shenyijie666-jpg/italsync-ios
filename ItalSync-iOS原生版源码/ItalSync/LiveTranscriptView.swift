@@ -131,7 +131,7 @@ struct LiveTranscriptView: View {
                                         .foregroundStyle(Color.blue.opacity(0.85))
                                     Text("点击下方蓝色按钮开始实时同传")
                                         .font(.headline)
-                                    Text("苹果本地离线语音包 0.1 秒极速出字 + Gemini AI 语境精翻与课堂笔记")
+                                    Text("Deepgram 云端识别 + Gemini AI 实时流式精翻与课堂笔记")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                         .multilineTextAlignment(.center)
@@ -151,7 +151,7 @@ struct LiveTranscriptView: View {
                                             Circle()
                                                 .fill(Color.blue)
                                                 .frame(width: 7, height: 7)
-                                            Text("实时离线同传中…")
+                                            Text(vm.settings.aiAutoPolish && !vm.settings.geminiApiKey.isEmpty ? "AI 实时直译中…" : "实时离线同传中…")
                                                 .font(.caption.bold())
                                                 .foregroundStyle(Color.blue)
                                         }
@@ -181,13 +181,14 @@ struct LiveTranscriptView: View {
                             }
 
                             Color.clear
-                                .frame(height: 16)
+                                .frame(height: 24)
                                 .id("BOTTOM_ANCHOR")
                                 .onAppear { isAtBottom = true }
                                 .onDisappear { isAtBottom = false }
                         }
                     }
                     .onAppear {
+                        isAtBottom = true
                         scrollToBottom(proxy: proxy, animated: false)
                     }
                     .onChange(of: vm.activeSessionId) { _, _ in
@@ -196,7 +197,12 @@ struct LiveTranscriptView: View {
                     }
                     .onChange(of: vm.activeSession.segments.count) { _, _ in
                         if isAtBottom {
-                            scrollToBottom(proxy: proxy, animated: true)
+                            proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
+                        }
+                    }
+                    .onChange(of: vm.activeSession.segments.last?.translation) { _, _ in
+                        if isAtBottom {
+                            proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
                         }
                     }
                     .onChange(of: vm.interimOriginal) { _, _ in

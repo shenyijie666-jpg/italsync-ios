@@ -221,6 +221,7 @@ struct AppSettings: Codable, Equatable {
     var speechEngineMode: SpeechEngineMode = .autoHybrid
     var whisperModelVariant: String = "openai_whisper-base"
     var aiAutoPolish: Bool = true
+    var instantLocalPreview: Bool = true
     var preferOnDeviceSpeech: Bool = true
     var fontSizeLevel: Int = 1 // 0=小, 1=中, 2=大
 
@@ -247,6 +248,7 @@ struct AppSettings: Codable, Equatable {
         speechEngineMode = try c.decodeIfPresent(SpeechEngineMode.self, forKey: .speechEngineMode) ?? .autoHybrid
         whisperModelVariant = try c.decodeIfPresent(String.self, forKey: .whisperModelVariant) ?? "openai_whisper-base"
         aiAutoPolish = try c.decodeIfPresent(Bool.self, forKey: .aiAutoPolish) ?? true
+        instantLocalPreview = try c.decodeIfPresent(Bool.self, forKey: .instantLocalPreview) ?? true
         preferOnDeviceSpeech = try c.decodeIfPresent(Bool.self, forKey: .preferOnDeviceSpeech) ?? true
         fontSizeLevel = try c.decodeIfPresent(Int.self, forKey: .fontSizeLevel) ?? 1
     }

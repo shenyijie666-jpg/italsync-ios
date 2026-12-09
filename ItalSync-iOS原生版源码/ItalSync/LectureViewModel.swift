@@ -27,8 +27,9 @@ final class LectureViewModel: ObservableObject {
     @Published var isAssigningSpeakers = false
     @Published var errorBanner: String? = nil
 
-    // Independent Local WhisperKit Model Manager
+    // Independent Local WhisperKit Model Manager & Floating PiP Subtitle Window
     let whisperManager = WhisperLocalManager()
+    let pipManager = FloatingSubtitlePiPManager()
 
     // Apple Native iOS 18 Offline Translation Configuration & Pack Status
     @Published var translationConfig: TranslationSession.Configuration? = nil
@@ -206,9 +207,21 @@ final class LectureViewModel: ObservableObject {
                         }
                     }
                 } else {
-                    // Only use local offline draft for the initial instant preview (before AI has painted this utterance)
-                    if !interimOriginal.isEmpty && interimGeminiAppliedRevision == 0 {
-                        interimTranslation = translated
+                    // Dual-engine racing:
+                    // - When instantLocalPreview is ON: Apple 0.05s immediately paints every new word
+                    //   whenever DeepSeek hasn't caught up to the latest revision yet (and never shortens text).
+                    // - When OFF: Apple only fills the initial empty preview before AI arrives.
+                    if !interimOriginal.isEmpty {
+                        if settings.instantLocalPreview {
+                            if interimGeminiAppliedRevision < interimRevision &&
+                                (interimTranslation.isEmpty || translated.count >= max(1, interimTranslation.count - 2)) {
+                                interimTranslation = translated
+                                refreshFloatingSubtitle()
+                            }
+                        } else if interimGeminiAppliedRevision == 0 {
+                            interimTranslation = translated
+                            refreshFloatingSubtitle()
+                        }
                     }
                 }
             }
@@ -287,12 +300,14 @@ final class LectureViewModel: ObservableObject {
                     seg.translation = partial
                     seg.isAiPolished = true
                 }
+                self?.refreshFloatingSubtitle()
             }
             if !finalPolished.isEmpty {
                 updateSegment(segmentId, persist: true) { seg in
                     seg.translation = finalPolished
                     seg.isAiPolished = true
                 }
+                refreshFloatingSubtitle()
             } else {
                 enqueueOfflineFallback(segmentId: segmentId, text: original)
             }
@@ -359,6 +374,7 @@ final class LectureViewModel: ObservableObject {
                     if existingLen == 0 || partial.count >= max(1, existingLen - 2) {
                         self.interimGeminiAppliedRevision = revision
                         self.interimTranslation = partial
+                        self.refreshFloatingSubtitle()
                     }
                 }
                 if !completed.isEmpty,
@@ -367,6 +383,7 @@ final class LectureViewModel: ObservableObject {
                    !self.interimOriginal.isEmpty {
                     self.interimGeminiAppliedRevision = revision
                     self.interimTranslation = completed
+                    self.refreshFloatingSubtitle()
                 }
             } catch {
                 // Silent fallback: keep local offline translation cleanly if AI is busy or offline
@@ -406,8 +423,10 @@ final class LectureViewModel: ObservableObject {
             }
             self.interimRevision += 1
             self.interimOriginal = text
+            self.refreshFloatingSubtitle()
 
-            // 2. Immediately wake Gemini real-time streaming translation on interim text
+            // 2. Simultaneously launch DeepSeek/Gemini real-time streaming translation (0ms wait!)
+            //    while Apple's 0.05s local engine paints the instant word-by-word preview in parallel.
             if let uid = self.activeUtteranceId {
                 self.scheduleRealtimeGeminiInterim(text: text, utteranceId: uid, revision: self.interimRevision)
             }
@@ -456,6 +475,7 @@ final class LectureViewModel: ObservableObject {
 
             self.sessions[self.activeSessionIndex].segments.append(seg)
             self.saveAll()
+            self.refreshFloatingSubtitle()
 
             let key = self.settings.activeAiKey
             if self.settings.aiAutoPolish && !key.isEmpty {
@@ -499,11 +519,14 @@ final class LectureViewModel: ObservableObject {
                 keyterms: terms,
                 preferOnDeviceApple: self.settings.preferOnDeviceSpeech
             )
+            self.pipManager.startSession()
+            self.refreshFloatingSubtitle()
             self.timer?.invalidate()
             self.timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self, self.isRecording else { return }
                     self.elapsedSec = Int(Date().timeIntervalSince(self.startTime)) + self.baseElapsed
+                    self.refreshFloatingSubtitle()
                 }
             }
         }
@@ -521,12 +544,29 @@ final class LectureViewModel: ObservableObject {
         activeUtteranceId = nil
         activeUtteranceStartSec = nil
         hybridSpeech.stop()
+        pipManager.stopSession()
         isRecording = false
         interimOriginal = ""
         interimTranslation = ""
         UIApplication.shared.isIdleTimerDisabled = false
         sessions[activeSessionIndex].durationSec = elapsedSec
         saveAll()
+    }
+
+    func refreshFloatingSubtitle() {
+        let itText: String
+        let zhText: String
+        if !interimOriginal.isEmpty {
+            itText = interimOriginal
+            zhText = interimTranslation
+        } else if let last = activeSession.segments.last {
+            itText = last.original
+            zhText = last.translation
+        } else {
+            itText = ""
+            zhText = ""
+        }
+        pipManager.update(italian: itText, chinese: zhText, elapsedSec: elapsedSec)
     }
 
     func toggleDirection() {

@@ -27,6 +27,12 @@ struct ContentView: View {
 
     var body: some View {
         ZStack {
+            // Invisible Picture-in-Picture sample buffer host (auto-floats subtitles when leaving app)
+            PiPHostView(pipManager: vm.pipManager)
+                .frame(width: 36, height: 14)
+                .opacity(0.01)
+                .allowsHitTesting(false)
+
             Group {
                 if showHome {
                     HomeDashboardView(
@@ -184,6 +190,20 @@ struct ContentView: View {
                             .frame(width: 32, height: 32)
                             .background(Color.white)
                             .clipShape(Circle())
+                    }
+                }
+
+                if vm.isRecording {
+                    Button {
+                        vm.pipManager.togglePiP()
+                    } label: {
+                        Image(systemName: vm.pipManager.isPiPActive ? "pip.exit" : "pip.enter")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(vm.pipManager.isPiPActive ? Color.blue : Color(white: 0.3))
+                            .frame(width: 34, height: 34)
+                            .background(Color.white)
+                            .clipShape(Circle())
+                            .shadow(color: Color.black.opacity(0.04), radius: 4, y: 1)
                     }
                 }
 

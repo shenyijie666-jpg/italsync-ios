@@ -57,7 +57,11 @@ final class NativeSpeechEngine {
 
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.record, mode: .measurement, options: [.duckOthers])
+            try session.setCategory(
+                .playAndRecord,
+                mode: .default,
+                options: [.mixWithOthers, .defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
+            )
             try session.setActive(true, options: .notifyOthersOnDeactivation)
         } catch {
             onError?("无法启动音频会话：\(error.localizedDescription)")

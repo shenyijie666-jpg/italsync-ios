@@ -231,7 +231,11 @@ final class HybridSpeechCoordinator: NSObject {
         stopSharedAudioEngine()
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.record, mode: .measurement, options: [.duckOthers])
+            try session.setCategory(
+                .playAndRecord,
+                mode: .default,
+                options: [.mixWithOthers, .defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
+            )
             try session.setActive(true, options: .notifyOthersOnDeactivation)
         } catch {
             onError?("音频会话启动失败：\(error.localizedDescription)")
@@ -244,7 +248,7 @@ final class HybridSpeechCoordinator: NSObject {
         let step = inputRate / 16000.0
 
         inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 2048, format: hwFormat) { [weak self] buffer, _ in
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
             guard let self, self.isRunning else { return }
             guard let floatPtr = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return }
 

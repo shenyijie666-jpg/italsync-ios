@@ -80,14 +80,9 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
     private func openSocketLocked(apiKey: String, direction: DirectionMode, model: String) {
         self.teardownLocked(notify: false, reason: nil)
 
-        // Nova-3 supports real-time Italian + English code-switching via `language=multi`!
-        // When falling back to `nova-2`, strictly use `it` (or `zh` for Chinese).
-        let lang: String
-        if direction == .zhToIt {
-            lang = "zh"
-        } else {
-            lang = (model == "nova-3") ? "multi" : "it"
-        }
+        // Strictly lock Italian (`it`) on Nova-3 so Italian speech is NEVER mis-transcribed as English!
+        // Nova-3 (`it`) still natively recognizes common English loanwords used in Italian lectures.
+        let lang = direction == .zhToIt ? "zh" : "it"
 
         var comps = URLComponents(string: "wss://api.deepgram.com/v1/listen")!
         comps.queryItems = [

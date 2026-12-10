@@ -13,8 +13,8 @@ enum GeminiService {
         let cfg = URLSessionConfiguration.default
         cfg.waitsForConnectivity = false
         cfg.httpMaximumConnectionsPerHost = 8
-        cfg.timeoutIntervalForRequest = 12
-        cfg.timeoutIntervalForResource = 25
+        cfg.timeoutIntervalForRequest = 7
+        cfg.timeoutIntervalForResource = 12
         return URLSession(configuration: cfg)
     }()
 
@@ -70,28 +70,35 @@ enum GeminiService {
     ) async throws -> String {
         let sysPrompt: String
         if fastPreview {
-            let lowerOrig = original.lowercased()
-            let matchedGloss = glossary.filter { lowerOrig.contains($0.italian.lowercased()) }.prefix(6)
-            let glossHint = matchedGloss.isEmpty
-                ? ""
-                : " 词表:" + matchedGloss.map { "\($0.italian)=\($0.chinese)" }.joined(separator: ";")
-            let prefixHint = lockedPrefix.isEmpty
-                ? ""
-                : " 尽量保留已有译文开头并顺畅向后补充新词，不要推翻重写前半句。"
+            // Static byte-identical system prompt maximizes DeepSeek automatic 90%-off Prefix Cache hits!
             sysPrompt = direction == .zhToIt
-                ? "中译意，只输出意大利语，禁止解释。\(glossHint)\(prefixHint)"
-                : "意译中，自然流畅，只输出纯简体中文，禁止思考或解释。\(glossHint)\(prefixHint)"
+                ? "中译意，完整译出每个词与细节，禁止遗漏、思考或解释，只输出纯意大利语。"
+                : "将意大利语（含夹杂英语与术语）忠实完整地口译为自然简体中文。必须译出每个实词与细节，严禁省略或概括；若提供已有译文开头请尽量沿用向后接续。只输出纯简体中文，禁止思考或解释。"
         } else {
             sysPrompt = buildLivePrompt(direction: direction, glossary: glossary, recentContext: recentContext)
         }
 
+        let lowerOrig = original.lowercased()
+        let matchedGloss = glossary.filter { lowerOrig.contains($0.italian.lowercased()) }.prefix(6)
+        let glossLine = matchedGloss.isEmpty
+            ? ""
+            : "术语：" + matchedGloss.map { "\($0.italian)=\($0.chinese)" }.joined(separator: ";") + "\n"
+
         let userPayload: String
-        if fastPreview && !lockedPrefix.isEmpty {
-            userPayload = "原文：\(original)\n已有译文开头：\(lockedPrefix)\n请输出完整顺畅的译文（尽量沿用开头向后接续）："
-        } else if !fastPreview && !recentContext.isEmpty {
-            userPayload = "<context>\(String(recentContext.suffix(90)))</context>\n<translate>\(original)</translate>"
+        if fastPreview {
+            if !lockedPrefix.isEmpty {
+                userPayload = "\(glossLine)原文：\(original)\n已有译文开头：\(lockedPrefix)\n完整译文："
+            } else if !glossLine.isEmpty {
+                userPayload = "\(glossLine)原文：\(original)"
+            } else {
+                userPayload = original
+            }
+        } else if !recentContext.isEmpty {
+            userPayload = "\(glossLine)<context>\(String(recentContext.suffix(90)))</context>\n<translate>\(original)</translate>"
+        } else if !glossLine.isEmpty {
+            userPayload = "\(glossLine)<translate>\(original)</translate>"
         } else {
-            userPayload = original
+            userPayload = "<translate>\(original)</translate>"
         }
 
         if provider == .deepseek {
@@ -101,7 +108,7 @@ enum GeminiService {
                 baseUrl: baseUrl,
                 systemPrompt: sysPrompt,
                 userText: userPayload,
-                maxTokens: fastPreview ? 96 : 240,
+                maxTokens: fastPreview ? 220 : 512,
                 temperature: fastPreview ? 0.0 : 0.15,
                 onToken: onToken
             )
@@ -116,7 +123,7 @@ enum GeminiService {
         let body: [String: Any] = [
             "system_instruction": ["parts": [["text": sysPrompt]]],
             "contents": [["role": "user", "parts": [["text": userPayload]]]],
-            "generationConfig": ["temperature": fastPreview ? 0.0 : 0.15, "maxOutputTokens": fastPreview ? 96 : 240]
+            "generationConfig": ["temperature": fastPreview ? 0.0 : 0.15, "maxOutputTokens": fastPreview ? 220 : 512]
         ]
 
         var req = URLRequest(url: url)
@@ -259,17 +266,11 @@ enum GeminiService {
         glossary: [GlossaryItem],
         recentContext: String
     ) -> String {
-        let glossHint = glossary.isEmpty
-            ? ""
-            : " 术语表：" + glossary.prefix(15).map { "\($0.italian)=\($0.chinese)" }.joined(separator: "; ") + "。"
-        let tagHint = recentContext.isEmpty
-            ? ""
-            : " <context>仅供理解前文指代与语境，绝对禁止翻译<context>里的内容，只翻译<translate>标签里的原文。"
-
+        // Static byte-identical system prompt so finalized polish ALSO hits DeepSeek's 90%-off Prefix Cache!
         if direction == .zhToIt {
-            return "将用户输入的中文直接口译为自然地道的意大利语。只输出译文，不要思考、解释或引号。\(glossHint)\(tagHint)"
+            return "将<translate>中的中文忠实完整地口译为自然地道的意大利语，严禁省略或漏翻。若有<context>仅供理解前文，绝不翻译<context>。只输出纯译文，禁止思考或引号。"
         }
-        return "将用户输入的意大利语直接口译为自然流畅的简体中文（贴合口语语气，半句直接译出对应半句）。只输出纯中文译文，严禁任何思考、分析、英文或引号。\(glossHint)\(tagHint)"
+        return "将<translate>中的意大利语（含夹杂英语与术语）忠实完整地口译为自然简体中文，必须译出每个实词、数字与细节，严禁省略或概括。若有<context>仅供理解前文指代，绝不翻译<context>。只输出纯简体中文，禁止思考或引号。"
     }
 
     static func generateLectureNotes(

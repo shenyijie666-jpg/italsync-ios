@@ -93,6 +93,19 @@ struct GlossaryPack: Identifiable, Codable, Equatable {
     var items: [GlossaryItem]
 }
 
+struct CourseFolder: Identifiable, Codable, Equatable {
+    var id: String = UUID().uuidString
+    var name: String
+    var colorIndex: Int = 0
+    var createdAt: Date = Date()
+
+    static let defaultFolders: [CourseFolder] = [
+        CourseFolder(id: "folder-major", name: "专业课", colorIndex: 0),
+        CourseFolder(id: "folder-arthistory", name: "艺术史", colorIndex: 1),
+        CourseFolder(id: "folder-italian", name: "语言课", colorIndex: 2)
+    ]
+}
+
 struct LectureSession: Identifiable, Codable, Equatable {
     var id: UUID = UUID()
     var title: String
@@ -100,10 +113,56 @@ struct LectureSession: Identifiable, Codable, Equatable {
     var durationSec: Int = 0
     var direction: DirectionMode = .itToZh
     var glossaryPackId: String? = "preset-academic"
+    var folderId: String? = nil // nil = 未分类
+    var audioFileNames: [String] = []
     var segments: [TranscriptSegment] = []
     var speakerNames: [Int: String] = [:]
     var notes: LectureNotes? = nil
     var chat: [ChatMessage] = []
+
+    init(
+        id: UUID = UUID(),
+        title: String,
+        createdAt: Date = Date(),
+        durationSec: Int = 0,
+        direction: DirectionMode = .itToZh,
+        glossaryPackId: String? = "preset-academic",
+        folderId: String? = nil,
+        audioFileNames: [String] = [],
+        segments: [TranscriptSegment] = [],
+        speakerNames: [Int: String] = [:],
+        notes: LectureNotes? = nil,
+        chat: [ChatMessage] = []
+    ) {
+        self.id = id
+        self.title = title
+        self.createdAt = createdAt
+        self.durationSec = durationSec
+        self.direction = direction
+        self.glossaryPackId = glossaryPackId
+        self.folderId = folderId
+        self.audioFileNames = audioFileNames
+        self.segments = segments
+        self.speakerNames = speakerNames
+        self.notes = notes
+        self.chat = chat
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? "未命名课程"
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        durationSec = try c.decodeIfPresent(Int.self, forKey: .durationSec) ?? 0
+        direction = try c.decodeIfPresent(DirectionMode.self, forKey: .direction) ?? .itToZh
+        glossaryPackId = try c.decodeIfPresent(String.self, forKey: .glossaryPackId)
+        folderId = try c.decodeIfPresent(String.self, forKey: .folderId)
+        audioFileNames = try c.decodeIfPresent([String].self, forKey: .audioFileNames) ?? []
+        segments = try c.decodeIfPresent([TranscriptSegment].self, forKey: .segments) ?? []
+        speakerNames = try c.decodeIfPresent([Int: String].self, forKey: .speakerNames) ?? [:]
+        notes = try c.decodeIfPresent(LectureNotes.self, forKey: .notes)
+        chat = try c.decodeIfPresent([ChatMessage].self, forKey: .chat) ?? []
+    }
 
     func speakerLabel(for speakerId: Int) -> String {
         speakerNames[speakerId] ?? "发言人 \(speakerId + 1)"
@@ -222,6 +281,7 @@ struct AppSettings: Codable, Equatable {
     var whisperModelVariant: String = "openai_whisper-base"
     var aiAutoPolish: Bool = true
     var instantLocalPreview: Bool = true
+    var saveAudioRecording: Bool = true
     var preferOnDeviceSpeech: Bool = true
     var fontSizeLevel: Int = 1 // 0=小, 1=中, 2=大
 
@@ -249,6 +309,7 @@ struct AppSettings: Codable, Equatable {
         whisperModelVariant = try c.decodeIfPresent(String.self, forKey: .whisperModelVariant) ?? "openai_whisper-base"
         aiAutoPolish = try c.decodeIfPresent(Bool.self, forKey: .aiAutoPolish) ?? true
         instantLocalPreview = try c.decodeIfPresent(Bool.self, forKey: .instantLocalPreview) ?? true
+        saveAudioRecording = try c.decodeIfPresent(Bool.self, forKey: .saveAudioRecording) ?? true
         preferOnDeviceSpeech = try c.decodeIfPresent(Bool.self, forKey: .preferOnDeviceSpeech) ?? true
         fontSizeLevel = try c.decodeIfPresent(Int.self, forKey: .fontSizeLevel) ?? 1
     }

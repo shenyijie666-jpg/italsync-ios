@@ -128,6 +128,8 @@ struct SettingsSheetView: View {
                 }
             }
 
+            Toggle("自动保存课堂录音（可回放/导出）", isOn: $vm.settings.saveAudioRecording)
+
             Toggle("0.05 秒逐词瞬出（本地预览 + AI 精翻）", isOn: $vm.settings.instantLocalPreview)
 
             Toggle("定稿后由 AI 自动语境精翻", isOn: $vm.settings.aiAutoPolish)

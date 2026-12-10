@@ -28,12 +28,18 @@ final class HybridSpeechCoordinator: NSObject {
     private var reconnectTimer: Timer?
     private var watchdogTimer: Timer?
     private var lastTranscriptAt: Date = Date()
+    private var lastConnectedAt: Date = Date()
+    private var lastAudioTapAt: CFAbsoluteTime = 0
+    private var silentBuffersInRow: Int = 0
     private var voiceBuffersSinceTranscript: Int = 0
+    private let audioWriter = LectureAudioWriter()
+    private var isRecordingAudioToFile: Bool = false
 
     // Real-time Classroom DSP Preprocessing (High-Pass Filter + Far-Field AGC)
     private var hpPrevIn: Float = 0
     private var hpPrevOut: Float = 0
-    private var agcGain: Float = 3.0
+    private var agcGain: Float = 2.0
+    private var lastLevelDispatchAt: CFAbsoluteTime = 0
 
     // Local WhisperKit rolling VAD buffer (16kHz Float32)
     private let bufferLock = NSLock()
@@ -100,6 +106,9 @@ final class HybridSpeechCoordinator: NSObject {
             guard let self, self.isRunning else { return }
             self.reconnectTimer?.invalidate()
             self.reconnectTimer = nil
+            self.lastConnectedAt = Date()
+            self.lastTranscriptAt = Date()
+            self.voiceBuffersSinceTranscript = 0
             self.stopAppleFallbackIfNeeded()
             self.clearWhisperBuffer()
             self.ensureSharedAudioEngineRunning()
@@ -153,7 +162,8 @@ final class HybridSpeechCoordinator: NSObject {
         direction: DirectionMode,
         deepgramKey: String,
         keyterms: [String],
-        preferOnDeviceApple: Bool
+        preferOnDeviceApple: Bool,
+        recordingFileName: String? = nil
     ) {
         stop()
         self.currentMode = mode
@@ -163,7 +173,16 @@ final class HybridSpeechCoordinator: NSObject {
         self.preferOnDeviceApple = preferOnDeviceApple
         self.isRunning = true
         self.lastTranscriptAt = Date()
+        self.lastConnectedAt = Date()
+        self.lastAudioTapAt = CFAbsoluteTimeGetCurrent()
+        self.silentBuffersInRow = 0
         self.voiceBuffersSinceTranscript = 0
+        if let recName = recordingFileName {
+            self.audioWriter.start(fileName: recName)
+            self.isRecordingAudioToFile = true
+        } else {
+            self.isRecordingAudioToFile = false
+        }
         self.startClassroomWatchdog()
 
         let wantsCloud = (mode == .cloudDeepgram || mode == .autoHybrid) && !self.deepgramKey.isEmpty && isNetworkOnline
@@ -244,25 +263,40 @@ final class HybridSpeechCoordinator: NSObject {
 
     private func startClassroomWatchdog() {
         watchdogTimer?.invalidate()
-        watchdogTimer = Timer.scheduledTimer(withTimeInterval: 8.0, repeats: true) { [weak self] _ in
+        watchdogTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
             guard let self, self.isRunning else { return }
-            // 1. Auto-recover if iOS silently stopped AVAudioEngine (e.g. notification or route change)
-            if (self.activeBackend == .cloudDeepgram || self.activeBackend == .localWhisper) && !self.audioEngine.isRunning {
-                self.startSharedAudioEngine()
+            let nowMono = CFAbsoluteTimeGetCurrent()
+            let nowDate = Date()
+
+            // 1. Detect silent iOS AVAudioEngine stall (even if `audioEngine.isRunning` still claims true!)
+            if self.activeBackend == .cloudDeepgram || self.activeBackend == .localWhisper {
+                if !self.audioEngine.isRunning || (nowMono - self.lastAudioTapAt) > 4.5 {
+                    self.startSharedAudioEngine()
+                }
             }
-            // 2. Zombie WebSocket detection: voice heard in classroom, but 0 Deepgram transcripts for > 25s
+
+            // 2. Fast Zombie WebSocket Recovery (12s instead of waiting 1-2 minutes for carrier NAT timeout!)
             if self.activeBackend == .cloudDeepgram &&
                 self.isNetworkOnline &&
-                !self.deepgramKey.isEmpty &&
-                self.voiceBuffersSinceTranscript >= 80 &&
-                Date().timeIntervalSince(self.lastTranscriptAt) > 25.0 {
-                self.lastTranscriptAt = Date()
-                self.voiceBuffersSinceTranscript = 0
-                self.deepgram.connect(
-                    apiKey: self.deepgramKey,
-                    direction: self.currentDirection,
-                    keyterms: self.activeKeyterms
-                )
+                !self.deepgramKey.isEmpty {
+                let stalledDuringSpeech = self.voiceBuffersSinceTranscript >= 35 &&
+                    nowDate.timeIntervalSince(self.lastTranscriptAt) > 12.0
+                // 3. Proactive seamless NAT refresh after 28 minutes ONLY during a quiet pause (>1.5s silence)
+                let proactiveSilentRefresh = nowDate.timeIntervalSince(self.lastConnectedAt) > 1680.0 &&
+                    self.silentBuffersInRow >= 45
+
+                if stalledDuringSpeech || proactiveSilentRefresh {
+                    self.lastTranscriptAt = nowDate
+                    self.lastConnectedAt = nowDate
+                    self.voiceBuffersSinceTranscript = 0
+                    self.silentBuffersInRow = 0
+                    self.startSharedAudioEngine()
+                    self.deepgram.connect(
+                        apiKey: self.deepgramKey,
+                        direction: self.currentDirection,
+                        keyterms: self.activeKeyterms
+                    )
+                }
             }
         }
     }
@@ -299,6 +333,7 @@ final class HybridSpeechCoordinator: NSObject {
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
             guard let self, self.isRunning else { return }
             guard let floatPtr = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return }
+            self.lastAudioTapAt = CFAbsoluteTimeGetCurrent()
 
             let inCount = Int(buffer.frameLength)
             let outCount = max(1, Int(Double(inCount) / step))
@@ -335,8 +370,10 @@ final class HybridSpeechCoordinator: NSObject {
                 let alpha: Float = desiredGain < self.agcGain ? 0.30 : 0.07
                 self.agcGain = self.agcGain + alpha * (desiredGain - self.agcGain)
                 self.voiceBuffersSinceTranscript += 1
+                self.silentBuffersInRow = 0
             } else {
                 self.agcGain = self.agcGain + 0.03 * (1.5 - self.agcGain)
+                self.silentBuffersInRow += 1
             }
 
             let gain = self.agcGain
@@ -351,7 +388,16 @@ final class HybridSpeechCoordinator: NSObject {
                 pcm16[i] = Int16(max(-1.0, min(1.0, boosted)) * 32767.0)
             }
             let outRms = sqrt(outSumSq / Float(outCount))
-            DispatchQueue.main.async { self.onLevel?(outRms) }
+            // Throttle UI audio meter updates to ~12fps so SwiftUI never lags during 2-hour lectures!
+            let nowTime = CFAbsoluteTimeGetCurrent()
+            if nowTime - self.lastLevelDispatchAt >= 0.08 {
+                self.lastLevelDispatchAt = nowTime
+                DispatchQueue.main.async { self.onLevel?(outRms) }
+            }
+
+            if self.isRecordingAudioToFile {
+                self.audioWriter.append(samples: floats)
+            }
 
             if self.activeBackend == .cloudDeepgram {
                 let data = pcm16.withUnsafeBufferPointer { Data(buffer: $0) }
@@ -462,7 +508,7 @@ final class HybridSpeechCoordinator: NSObject {
         }
     }
 
-    func stop() {
+    func stop(onRecordingFinished: ((String?) -> Void)? = nil) {
         isRunning = false
         reconnectTimer?.invalidate()
         reconnectTimer = nil
@@ -473,6 +519,14 @@ final class HybridSpeechCoordinator: NSObject {
         stopSharedAudioEngine()
         clearWhisperBuffer()
         setBackend(.idle)
+        if isRecordingAudioToFile {
+            isRecordingAudioToFile = false
+            audioWriter.finish { savedName in
+                onRecordingFinished?(savedName)
+            }
+        } else {
+            onRecordingFinished?(nil)
+        }
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         DispatchQueue.main.async { self.onLevel?(0) }
     }

@@ -18,6 +18,8 @@ struct ContentView: View {
     @State private var showGlossary = false
     @State private var showRenameTitle = false
     @State private var titleDraft = ""
+    @State private var showNewFolderAlert = false
+    @State private var newFolderDraft = ""
 
     private let pageBg = Color(red: 0.955, green: 0.96, blue: 0.972)
 
@@ -69,6 +71,16 @@ struct ContentView: View {
                 TextField("课程名称", text: $titleDraft)
                 Button("取消", role: .cancel) {}
                 Button("保存") { vm.updateTitle(titleDraft) }
+            }
+            .alert("新建课程文件夹", isPresented: $showNewFolderAlert) {
+                TextField("例如：雕塑课、艺术史、素描", text: $newFolderDraft)
+                Button("取消", role: .cancel) { newFolderDraft = "" }
+                Button("创建并归类") {
+                    if let f = vm.createFolder(name: newFolderDraft) {
+                        vm.moveSession(vm.activeSessionId, toFolder: f.id)
+                    }
+                    newFolderDraft = ""
+                }
             }
 
             if showSplash {
@@ -158,15 +170,43 @@ struct ContentView: View {
                         .frame(width: 32, height: 32)
                 }
 
-                Button {
-                    titleDraft = vm.activeSession.title
-                    showRenameTitle = true
+                Menu {
+                    Section("归类到文件夹") {
+                        Button {
+                            vm.moveSession(vm.activeSessionId, toFolder: nil)
+                        } label: {
+                            Label("未分类", systemImage: vm.activeSession.folderId == nil ? "checkmark" : "folder")
+                        }
+                        ForEach(vm.folders) { folder in
+                            Button {
+                                vm.moveSession(vm.activeSessionId, toFolder: folder.id)
+                            } label: {
+                                Label(
+                                    folder.name,
+                                    systemImage: vm.activeSession.folderId == folder.id ? "checkmark" : "folder.fill"
+                                )
+                            }
+                        }
+                    }
+                    Divider()
+                    Button {
+                        newFolderDraft = ""
+                        showNewFolderAlert = true
+                    } label: {
+                        Label("新建文件夹…", systemImage: "folder.badge.plus")
+                    }
+                    Button {
+                        titleDraft = vm.activeSession.title
+                        showRenameTitle = true
+                    } label: {
+                        Label("重命名本节课", systemImage: "pencil")
+                    }
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "folder")
                             .font(.system(size: 14, weight: .medium))
                             .foregroundStyle(Color(white: 0.35))
-                        Text(vm.activeSession.title)
+                        Text(vm.folder(for: vm.activeSession)?.name ?? "未分类")
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(Color(white: 0.12))
                             .lineLimit(1)

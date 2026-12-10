@@ -11,6 +11,7 @@ struct TranslationJob: Sendable {
 @MainActor
 final class LectureViewModel: ObservableObject {
     @Published var sessions: [LectureSession] = []
+    @Published var folders: [CourseFolder] = CourseFolder.defaultFolders
     @Published var activeSessionId: UUID = UUID()
     @Published var settings: AppSettings = AppSettings()
     @Published var glossaries: [GlossaryPack] = OfflineGlossary.defaultPacks
@@ -29,9 +30,10 @@ final class LectureViewModel: ObservableObject {
     @Published var isAssigningSpeakers = false
     @Published var errorBanner: String? = nil
 
-    // Independent Local WhisperKit Model Manager & Floating PiP Subtitle Window
+    // Independent Local WhisperKit Model Manager, Floating PiP Window & Audio Player
     let whisperManager = WhisperLocalManager()
     let pipManager = FloatingSubtitlePiPManager()
+    let audioPlayer = LectureAudioPlayer()
 
     // Apple Native iOS 18 Offline Translation Configuration & Pack Status
     @Published var translationConfig: TranslationSession.Configuration? = nil
@@ -50,13 +52,13 @@ final class LectureViewModel: ObservableObject {
     private var wakeContinuation: AsyncStream<Void>.Continuation?
     private var isTranslationLoopActive = false
 
-    // Route A: Non-blocking Turbo Deepgram -> LocalAgreement Stability -> Real-time AI Pipeline
+    // Route A: Non-blocking 2-Slot Pipelined Deepgram -> Real-time AI Pipeline
     private var activeUtteranceId: UUID? = nil
     private var activeUtteranceStartSec: Int? = nil
     private var interimRevision: Int = 0
     private var interimGeminiAppliedRevision: Int = 0
-    private var interimGeminiTask: Task<Void, Never>? = nil
-    private var isInterimAiInFlight: Bool = false
+    private var interimAiTasks: [Task<Void, Never>] = []
+    private var inFlightInterimCount: Int = 0
     private var lastInterimAiStartedAt: Date = .distantPast
     private var lastSentInterimText: String = ""
     private var latestInterimTextForGemini: String = ""
@@ -64,8 +66,10 @@ final class LectureViewModel: ObservableObject {
     private var stabilityFlushTimer: Timer? = nil
 
     private let sessionsKey = "italsync_native_sessions_v1"
+    private let foldersKey = "italsync_native_folders_v1"
     private let settingsKey = "italsync_native_settings_v1"
     private let glossariesKey = "italsync_native_glossaries_v1"
+    private var saveDebounceTask: Task<Void, Never>? = nil
 
     init() {
         loadAll()
@@ -79,6 +83,7 @@ final class LectureViewModel: ObservableObject {
         hybridSpeech.whisperManager = whisperManager
         refreshTranslationConfig()
         wireSpeechCallbacks()
+        audioPlayer.load(fileNames: activeSession.audioFileNames)
         Task {
             await checkOfflinePacksStatus()
             await whisperManager.preloadIfDownloaded()
@@ -247,6 +252,9 @@ final class LectureViewModel: ObservableObject {
 
     private func enqueueOfflineFallback(segmentId: UUID, text: String) {
         self.pendingFinalJobs.append((segmentId, text))
+        if self.pendingFinalJobs.count > 15 {
+            self.pendingFinalJobs.removeFirst(self.pendingFinalJobs.count - 15)
+        }
         if self.isTranslationLoopActive {
             self.wakeContinuation?.yield(())
         } else {
@@ -327,24 +335,34 @@ final class LectureViewModel: ObservableObject {
         latestInterimTextForGemini = text
         if text == lastSentInterimText { return }
 
-        // Turbo non-starving pipeline:
-        // - If no AI interim call is running -> launch IMMEDIATELY (0ms wait!)
-        // - If one is running -> let it finish painting live Chinese tokens; it will immediately chain the newest text on exit.
-        // - Safety valve: if an in-flight call has been stuck > 1.2s, cancel and restart with newest text.
-        if !isInterimAiInFlight {
+        // 2-Slot Overlapped HTTP/2 Pipelining:
+        // - Slot 1 launches IMMEDIATELY (0ms wait)
+        // - Slot 2 overlaps 0.25s later WITHOUT cancelling Slot 1 -> cuts visible cadence from ~0.5s (2-3 words) down to ~0.25s (1 word at a time!)
+        // - Safety valve: 3.5s so Italy->China DeepSeek calls are never killed prematurely
+        let elapsed = Date().timeIntervalSince(lastInterimAiStartedAt)
+        let charDelta = abs(text.count - lastSentInterimText.count)
+        if inFlightInterimCount == 0 {
             launchGeminiInterimTask(text: text, utteranceId: utteranceId, revision: revision)
-        } else if Date().timeIntervalSince(lastInterimAiStartedAt) > 1.2 {
-            interimGeminiTask?.cancel()
-            isInterimAiInFlight = false
+        } else if inFlightInterimCount == 1 && elapsed >= 0.25 && charDelta >= 4 {
+            // Only fire overlapped Slot 2 when at least ~1 real new word arrived (saves ~35% redundant punctuation calls!)
+            launchGeminiInterimTask(text: text, utteranceId: utteranceId, revision: revision)
+        } else if elapsed > 3.5 {
+            cancelAllInterimAiTasks()
             launchGeminiInterimTask(text: text, utteranceId: utteranceId, revision: revision)
         }
+    }
+
+    private func cancelAllInterimAiTasks() {
+        for t in interimAiTasks { t.cancel() }
+        interimAiTasks.removeAll()
+        inFlightInterimCount = 0
     }
 
     private func launchGeminiInterimTask(text: String, utteranceId: UUID, revision: Int) {
         let key = settings.activeAiKey
         guard !key.isEmpty else { return }
 
-        isInterimAiInFlight = true
+        inFlightInterimCount += 1
         lastInterimAiStartedAt = Date()
         lastSentInterimText = text
 
@@ -355,8 +373,10 @@ final class LectureViewModel: ObservableObject {
         let items = activeGlossary?.items ?? []
         let existingPrefix = interimTranslation.trimmingCharacters(in: .whitespacesAndNewlines)
         let existingLen = existingPrefix.count
+        // Only lock prefix when it's a reasonable length so a drifted/long prefix never poisons fresh sentences
+        let safeLockedPrefix = (existingLen > 0 && existingLen <= 50 && text.count >= 8) ? existingPrefix : ""
 
-        interimGeminiTask = Task { [weak self] in
+        let task = Task { [weak self] in
             guard let self else { return }
             do {
                 let completed = try await GeminiService.streamTranslate(
@@ -367,7 +387,7 @@ final class LectureViewModel: ObservableObject {
                     glossary: items,
                     recentContext: "",
                     fastPreview: true,
-                    lockedPrefix: existingPrefix,
+                    lockedPrefix: safeLockedPrefix,
                     provider: provider,
                     baseUrl: baseUrl
                 ) { [weak self] partial in
@@ -375,9 +395,8 @@ final class LectureViewModel: ObservableObject {
                     guard self.activeUtteranceId == utteranceId,
                           revision >= self.interimGeminiAppliedRevision,
                           !self.interimOriginal.isEmpty else { return }
-                    // Anti-flicker guard: never collapse an already-visible sentence back to 1-2 chars
-                    // while the next streaming pass is still catching up!
-                    if existingLen == 0 || partial.count >= max(1, existingLen - 2) {
+                    let curLen = self.interimTranslation.count
+                    if curLen == 0 || partial.count >= max(1, curLen - 2) {
                         self.interimGeminiAppliedRevision = revision
                         self.interimTranslation = partial
                         self.refreshFloatingSubtitle()
@@ -387,26 +406,32 @@ final class LectureViewModel: ObservableObject {
                    self.activeUtteranceId == utteranceId,
                    revision >= self.interimGeminiAppliedRevision,
                    !self.interimOriginal.isEmpty {
-                    self.interimGeminiAppliedRevision = revision
-                    self.interimTranslation = completed
-                    self.refreshFloatingSubtitle()
+                    let curLen = self.interimTranslation.count
+                    if curLen == 0 || completed.count >= max(1, min(existingLen, curLen) - 4) {
+                        self.interimGeminiAppliedRevision = revision
+                        self.interimTranslation = completed
+                        self.refreshFloatingSubtitle()
+                    }
                 }
             } catch {
-                // Silent fallback: keep local offline translation cleanly if AI is busy or offline
+                // Silent fallback: keep existing preview cleanly if AI is busy or offline
             }
 
-            // Immediately chain the latest Italian text if Deepgram updated while we were streaming (0ms gap!)
-            self.isInterimAiInFlight = false
-            if self.activeUtteranceId == utteranceId,
-               !self.latestInterimTextForGemini.isEmpty,
-               self.latestInterimTextForGemini != self.lastSentInterimText {
-                self.launchGeminiInterimTask(
-                    text: self.latestInterimTextForGemini,
-                    utteranceId: utteranceId,
-                    revision: self.interimRevision
-                )
+            self.inFlightInterimCount = max(0, self.inFlightInterimCount - 1)
+            if self.inFlightInterimCount == 0 {
+                self.interimAiTasks.removeAll()
+                if self.activeUtteranceId == utteranceId,
+                   !self.latestInterimTextForGemini.isEmpty,
+                   self.latestInterimTextForGemini != self.lastSentInterimText {
+                    self.launchGeminiInterimTask(
+                        text: self.latestInterimTextForGemini,
+                        utteranceId: utteranceId,
+                        revision: self.interimRevision
+                    )
+                }
             }
         }
+        interimAiTasks.append(task)
     }
 
     private func wireSpeechCallbacks() {
@@ -415,6 +440,10 @@ final class LectureViewModel: ObservableObject {
         }
         hybridSpeech.onBackendChange = { [weak self] badge in
             self?.activeEngineBadge = badge
+            // Auto-clear red disconnect warning banner as soon as Deepgram reconnects!
+            if badge == .cloudDeepgram {
+                self?.errorBanner = nil
+            }
         }
         hybridSpeech.onError = { [weak self] msg in
             self?.errorBanner = msg
@@ -477,13 +506,12 @@ final class LectureViewModel: ObservableObject {
         hybridSpeech.onFinal = { [weak self] finalText in
             guard let self else { return }
 
-            // Cancel any in-flight interim AI task & stability timer for this utterance
+            let prevSentText = self.lastSentInterimText
+            // Cancel any in-flight interim AI tasks & stability timer for this utterance
             self.stabilityFlushTimer?.invalidate()
             self.stabilityFlushTimer = nil
             self.previousInterimWords = []
-            self.interimGeminiTask?.cancel()
-            self.interimGeminiTask = nil
-            self.isInterimAiInFlight = false
+            self.cancelAllInterimAiTasks()
             self.lastSentInterimText = ""
             self.latestInterimTextForGemini = ""
 
@@ -492,6 +520,14 @@ final class LectureViewModel: ObservableObject {
             let items = self.activeGlossary?.items ?? []
             let matchedKw = OfflineGlossary.matchKeywords(in: finalText, items: items)
             let draftTrans = self.interimTranslation.isEmpty ? "…" : self.interimTranslation
+            let alreadyAiTranslatedExactShort: Bool = {
+                guard self.interimGeminiAppliedRevision > 0,
+                      draftTrans != "…",
+                      finalText.count < 45 else { return false }
+                let a = prevSentText.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+                let b = finalText.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+                return !a.isEmpty && a.caseInsensitiveCompare(b) == .orderedSame
+            }()
 
             // Reset active interim slot immediately so next utterance starts cleanly
             self.activeUtteranceId = nil
@@ -514,16 +550,20 @@ final class LectureViewModel: ObservableObject {
                 elapsedSec: startSec,
                 original: finalText,
                 translation: draftTrans,
+                isAiPolished: alreadyAiTranslatedExactShort,
                 keywords: matchedKw
             )
 
             self.sessions[self.activeSessionIndex].segments.append(seg)
-            self.saveAll()
+            self.scheduleDebouncedSave()
             self.refreshFloatingSubtitle()
 
             let key = self.settings.activeAiKey
-            if self.settings.aiAutoPolish && !key.isEmpty {
-                // Final context-aware Gemini streaming polish, updating this exact segment ID in place
+            if alreadyAiTranslatedExactShort {
+                // Save redundant API call: live AI already translated this exact short sentence!
+                return
+            } else if self.settings.aiAutoPolish && !key.isEmpty {
+                // Final context-aware AI streaming polish, updating this exact segment ID in place
                 Task {
                     await self.runStreamingGeminiPolish(segmentId: seg.id, original: finalText)
                 }
@@ -549,6 +589,7 @@ final class LectureViewModel: ObservableObject {
                 self.errorBanner = err
                 return
             }
+            self.audioPlayer.stop()
             self.baseElapsed = self.activeSession.durationSec
             self.startTime = Date()
             self.elapsedSec = self.baseElapsed
@@ -556,12 +597,16 @@ final class LectureViewModel: ObservableObject {
             UIApplication.shared.isIdleTimerDisabled = true
 
             let terms = self.activeGlossary?.items.map(\.italian) ?? []
+            let recFileName: String? = self.settings.saveAudioRecording
+                ? AudioRecordingStore.makeFileName(sessionId: self.activeSessionId)
+                : nil
             self.hybridSpeech.start(
                 mode: self.settings.speechEngineMode,
                 direction: self.activeSession.direction,
                 deepgramKey: self.settings.deepgramApiKey,
                 keyterms: terms,
-                preferOnDeviceApple: self.settings.preferOnDeviceSpeech
+                preferOnDeviceApple: self.settings.preferOnDeviceSpeech,
+                recordingFileName: recFileName
             )
             self.pipManager.startSession()
             self.refreshFloatingSubtitle()
@@ -583,14 +628,24 @@ final class LectureViewModel: ObservableObject {
         stabilityFlushTimer?.invalidate()
         stabilityFlushTimer = nil
         previousInterimWords = []
-        interimGeminiTask?.cancel()
-        interimGeminiTask = nil
-        isInterimAiInFlight = false
+        cancelAllInterimAiTasks()
         lastSentInterimText = ""
         latestInterimTextForGemini = ""
         activeUtteranceId = nil
         activeUtteranceStartSec = nil
-        hybridSpeech.stop()
+        let targetSessionId = activeSessionId
+        hybridSpeech.stop { [weak self] savedFileName in
+            Task { @MainActor [weak self] in
+                guard let self, let fileName = savedFileName else { return }
+                if let idx = self.sessions.firstIndex(where: { $0.id == targetSessionId }) {
+                    self.sessions[idx].audioFileNames.append(fileName)
+                    self.saveAll()
+                    if self.activeSessionId == targetSessionId {
+                        self.audioPlayer.load(fileNames: self.sessions[idx].audioFileNames)
+                    }
+                }
+            }
+        }
         pipManager.stopSession()
         isRecording = false
         interimOriginal = ""
@@ -628,29 +683,75 @@ final class LectureViewModel: ObservableObject {
         if wasRecording { startRecording() }
     }
 
-    func createAndSelectSession(direction: DirectionMode) {
+    func createAndSelectSession(direction: DirectionMode, folderId: String? = nil) {
         if isRecording { stopRecording() }
-        let s = Self.makeNewSession(direction: direction)
+        audioPlayer.stop()
+        var s = Self.makeNewSession(direction: direction)
+        s.folderId = folderId
         sessions.insert(s, at: 0)
         activeSessionId = s.id
         elapsedSec = 0
+        audioPlayer.load(fileNames: [])
         saveAll()
         refreshTranslationConfig()
     }
 
     func selectSession(_ id: UUID) {
         if isRecording { stopRecording() }
+        audioPlayer.stop()
         activeSessionId = id
         elapsedSec = activeSession.durationSec
+        audioPlayer.load(fileNames: activeSession.audioFileNames)
         refreshTranslationConfig()
     }
 
     func deleteSession(_ id: UUID) {
         if sessions.count <= 1 { return }
+        if let doomed = sessions.first(where: { $0.id == id }) {
+            AudioRecordingStore.deleteFiles(doomed.audioFileNames)
+        }
         sessions.removeAll(where: { $0.id == id })
         if activeSessionId == id {
+            audioPlayer.stop()
             activeSessionId = sessions[0].id
+            audioPlayer.load(fileNames: activeSession.audioFileNames)
         }
+        saveAll()
+    }
+
+    // MARK: - Course Folder Management
+    func folder(for session: LectureSession) -> CourseFolder? {
+        guard let fid = session.folderId else { return nil }
+        return folders.first(where: { $0.id == fid })
+    }
+
+    func createFolder(name: String, colorIndex: Int? = nil) -> CourseFolder? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let folder = CourseFolder(name: trimmed, colorIndex: colorIndex ?? (folders.count % 5))
+        folders.append(folder)
+        saveAll()
+        return folder
+    }
+
+    func renameFolder(_ id: String, name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let idx = folders.firstIndex(where: { $0.id == id }) else { return }
+        folders[idx].name = trimmed
+        saveAll()
+    }
+
+    func deleteFolder(_ id: String) {
+        folders.removeAll(where: { $0.id == id })
+        for idx in sessions.indices where sessions[idx].folderId == id {
+            sessions[idx].folderId = nil
+        }
+        saveAll()
+    }
+
+    func moveSession(_ sessionId: UUID, toFolder folderId: String?) {
+        guard let idx = sessions.firstIndex(where: { $0.id == sessionId }) else { return }
+        sessions[idx].folderId = folderId
         saveAll()
     }
 
@@ -788,15 +889,38 @@ final class LectureViewModel: ObservableObject {
             if let segIdx = sessions[sessIdx].segments.firstIndex(where: { $0.id == id }) {
                 mutate(&sessions[sessIdx].segments[segIdx])
                 if persist {
-                    saveAll()
+                    scheduleDebouncedSave()
                 }
                 return
             }
         }
     }
 
+    /// Coalesces disk writes to at most once every 3s on a background thread so 2-hour lectures NEVER freeze the UI!
+    private func scheduleDebouncedSave() {
+        saveDebounceTask?.cancel()
+        let sessionsSnap = sessions
+        let foldersSnap = folders
+        let settingsSnap = settings
+        let glossariesSnap = glossaries
+        let sKey = sessionsKey
+        let fKey = foldersKey
+        let setKey = settingsKey
+        let gKey = glossariesKey
+        saveDebounceTask = Task.detached(priority: .utility) {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            if Task.isCancelled { return }
+            if let d = try? JSONEncoder().encode(sessionsSnap) { UserDefaults.standard.set(d, forKey: sKey) }
+            if let d = try? JSONEncoder().encode(foldersSnap) { UserDefaults.standard.set(d, forKey: fKey) }
+            if let d = try? JSONEncoder().encode(settingsSnap) { UserDefaults.standard.set(d, forKey: setKey) }
+            if let d = try? JSONEncoder().encode(glossariesSnap) { UserDefaults.standard.set(d, forKey: gKey) }
+        }
+    }
+
     func saveAll() {
+        saveDebounceTask?.cancel()
         if let d = try? JSONEncoder().encode(sessions) { UserDefaults.standard.set(d, forKey: sessionsKey) }
+        if let d = try? JSONEncoder().encode(folders) { UserDefaults.standard.set(d, forKey: foldersKey) }
         if let d = try? JSONEncoder().encode(settings) { UserDefaults.standard.set(d, forKey: settingsKey) }
         if let d = try? JSONEncoder().encode(glossaries) { UserDefaults.standard.set(d, forKey: glossariesKey) }
     }
@@ -805,6 +929,10 @@ final class LectureViewModel: ObservableObject {
         if let d = UserDefaults.standard.data(forKey: sessionsKey),
            let decoded = try? JSONDecoder().decode([LectureSession].self, from: d) {
             sessions = decoded
+        }
+        if let d = UserDefaults.standard.data(forKey: foldersKey),
+           let decoded = try? JSONDecoder().decode([CourseFolder].self, from: d) {
+            folders = decoded
         }
         if let d = UserDefaults.standard.data(forKey: settingsKey),
            let decoded = try? JSONDecoder().decode(AppSettings.self, from: d) {

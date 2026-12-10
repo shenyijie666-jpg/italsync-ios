@@ -29,12 +29,35 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
     ]
 
     private static let italianDanglingEndWords: Set<String> = [
+        // Prepositions, articles, conjunctions, relative pronouns
         "per", "di", "a", "da", "in", "con", "su", "tra", "fra", "che", "cui",
-        "e", "o", "ma", "il", "lo", "la", "i", "gli", "le", "un", "uno", "una",
+        "e", "ed", "o", "od", "ma", "il", "lo", "la", "i", "gli", "le", "un", "uno", "una",
         "del", "dello", "della", "dei", "degli", "delle",
         "al", "allo", "alla", "ai", "agli", "alle",
+        "dal", "dallo", "dalla", "dai", "dagli", "dalle",
         "nel", "nello", "nella", "nei", "negli", "nelle",
-        "sul", "sulla", "lui", "lei", "loro", "non", "perché", "quindi", "mentre", "quando"
+        "sul", "sullo", "sulla", "sui", "sugli", "sulle",
+        "col", "coi", "non", "se", "come", "dove", "mentre", "quando",
+        "perché", "quindi", "però", "allora", "cioè", "oppure", "anche",
+        "molto", "più", "meno", "così", "questo", "questa", "questi", "queste",
+        "quello", "quella", "quelli", "quelle", "quale", "quali", "chi", "cosa",
+        "senza", "verso", "dopo", "prima", "durante", "secondo", "sopra", "sotto",
+        "dentro", "fuori", "contro", "oltre", "attraverso", "lui", "lei", "loro",
+        // Auxiliary & modal verbs (clause is grammatically incomplete if ending right here!)
+        "è", "sono", "siamo", "siete", "era", "erano", "sia", "fosse",
+        "ho", "hai", "ha", "abbiamo", "avete", "hanno", "aveva", "avevano",
+        "deve", "devono", "dobbiamo", "può", "possono", "possiamo",
+        "vuole", "vogliono", "vogliamo", "sta", "stanno", "stiamo",
+        "viene", "vengono", "fa", "fanno", "va", "vanno",
+        // Common English dangling words (for IT+EN code-switching)
+        "the", "a", "an", "of", "to", "in", "for", "with", "on", "at", "by", "from",
+        "and", "or", "but", "that", "which", "is", "are", "was", "were", "have", "has"
+    ]
+
+    private static let standaloneShortReplies: Set<String> = [
+        "sì", "si", "no", "ok", "okay", "esatto", "perfetto", "certo", "giusto",
+        "grazie", "prego", "bravo", "brava", "bravi", "chiaro", "capito", "ecco",
+        "bene", "va bene", "d'accordo", "ovviamente", "assolutamente", "davvero"
     ]
 
     func connect(apiKey: String, direction: DirectionMode, keyterms: [String]) {
@@ -57,7 +80,14 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
     private func openSocketLocked(apiKey: String, direction: DirectionMode, model: String) {
         self.teardownLocked(notify: false, reason: nil)
 
-        let lang = direction == .zhToIt ? "zh" : "it"
+        // Nova-3 supports real-time Italian + English code-switching via `language=multi`!
+        // When falling back to `nova-2`, strictly use `it` (or `zh` for Chinese).
+        let lang: String
+        if direction == .zhToIt {
+            lang = "zh"
+        } else {
+            lang = (model == "nova-3") ? "multi" : "it"
+        }
 
         var comps = URLComponents(string: "wss://api.deepgram.com/v1/listen")!
         comps.queryItems = [
@@ -68,8 +98,8 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
             URLQueryItem(name: "channels", value: "1"),
             URLQueryItem(name: "interim_results", value: "true"),
             URLQueryItem(name: "punctuate", value: "true"),
-            URLQueryItem(name: "endpointing", value: "1100"),
-            URLQueryItem(name: "utterance_end_ms", value: "2200")
+            URLQueryItem(name: "endpointing", value: "700"),
+            URLQueryItem(name: "utterance_end_ms", value: "1400")
         ]
 
         guard let url = comps.url else {
@@ -140,7 +170,11 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
             guard let self, self.isConnected, self.task != nil else { return }
             self.pendingAudio.append(data)
             if self.pendingAudio.count > 64_000 {
-                self.pendingAudio.removeFirst(self.pendingAudio.count - 64_000)
+                // Strictly align drop count to 2-byte Int16 sample boundary so PCM16 never turns into static!
+                let drop = (self.pendingAudio.count - 64_000) & ~1
+                if drop > 0 {
+                    self.pendingAudio.removeFirst(drop)
+                }
             }
             self.drainSendQueueLocked()
         }
@@ -215,8 +249,8 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
               let type = obj["type"] as? String else { return }
 
         if type == "UtteranceEnd" {
-            // Only flush on UtteranceEnd if it's not a tiny dangling half-clause
-            if accumulatedFinal.count >= 80 || !Self.endsWithDanglingWord(accumulatedFinal) {
+            // 1.4s full silence: commit unless it's a tiny incomplete dangling fragment (< 45 chars)
+            if accumulatedFinal.count >= 45 || !Self.endsIncompletely(accumulatedFinal) {
                 flushAccumulatedLocked()
             }
             return
@@ -240,15 +274,21 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
-    /// Smart sentence-boundary & Italian clause splitter:
-    /// 1. Splits right at any sentence-ending punctuation (. ? ! 。 ？ ！), keeping trailing tail live!
-    /// 2. On speechFinal (natural pause), commits if we have a meaningful clause (>=18 chars or ends with punctuation).
-    /// 3. On long run-on speech (>=145 chars without period), cuts cleanly at last comma or Italian conjunction.
+    /// Semantic + Acoustic Hybrid Sentence Boundary Engine:
+    /// 1. Extracts complete punctuated sentences (. ? ! 。 ？ ！ >= 16 chars) cleanly without waiting for long silence.
+    /// 2. Recognizes short standalone replies ("Sì.", "Va bene.", "Esatto.") on natural pauses.
+    /// 3. Holds mid-sentence pauses if the clause ends with a comma, preposition, article, conjunction, or auxiliary verb.
+    /// 4. Splits long uninterrupted lecture monologues (>= 165 chars) cleanly at commas or Italian clause connectors.
     private func processSmartSegmentationLocked(speechFinal: Bool) {
-        // Step 1: Extract complete sentences ending with . ? ! 。 ？ ！ (min 35 chars so brief false periods don't chop mid-thought)
-        while let splitIdx = Self.findFirstSentenceBoundary(in: accumulatedFinal, minChars: 35) {
+        // Step 1: Extract complete punctuated sentences (>= 16 chars, e.g. "Il bar in cui vai sempre.")
+        while let splitIdx = Self.findFirstSentenceBoundary(in: accumulatedFinal, minChars: 16) {
             let sentence = String(accumulatedFinal[..<splitIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
             let remainder = String(accumulatedFinal[splitIdx...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            // If this sentence ends right at the end of the current buffer AND speechFinal is false,
+            // wait if it's very short (< 24 chars) unless another sentence already started after it.
+            if remainder.isEmpty && !speechFinal && sentence.count < 24 {
+                break
+            }
             accumulatedFinal = remainder
             if !sentence.isEmpty {
                 DispatchQueue.main.async { self.onFinal?(sentence) }
@@ -257,25 +297,32 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
 
         guard !accumulatedFinal.isEmpty else { return }
 
-        // Step 2: Natural pause (speechFinal) - commit if punctuated or a substantial non-dangling sentence
+        // Step 2: Natural pause (speechFinal = 0.7s pause)
         if speechFinal {
-            if Self.endsWithSentencePunct(accumulatedFinal) ||
-                (accumulatedFinal.count >= 75 && !Self.endsWithDanglingWord(accumulatedFinal)) {
+            if Self.isCompleteStandaloneShortReply(accumulatedFinal) {
+                flushAccumulatedLocked()
+                return
+            }
+            if Self.endsWithSentencePunct(accumulatedFinal) && !Self.endsIncompletely(accumulatedFinal) {
+                flushAccumulatedLocked()
+                return
+            }
+            if accumulatedFinal.count >= 38 && !Self.endsIncompletely(accumulatedFinal) {
                 flushAccumulatedLocked()
                 return
             }
         }
 
-        // Step 3: Very long nonstop lecture paragraph without period -> split cleanly at comma or Italian conjunction
-        if accumulatedFinal.count >= 220 {
-            if let cutIdx = Self.findCleanClauseCutIndex(in: accumulatedFinal, minChars: 95) {
+        // Step 3: Long nonstop lecture paragraph without period -> split cleanly at comma or Italian clause starter
+        if accumulatedFinal.count >= 165 {
+            if let cutIdx = Self.findCleanClauseCutIndex(in: accumulatedFinal, minChars: 70) {
                 let firstPart = String(accumulatedFinal[..<cutIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
                 let tailPart = String(accumulatedFinal[cutIdx...]).trimmingCharacters(in: .whitespacesAndNewlines)
                 accumulatedFinal = tailPart
                 if !firstPart.isEmpty {
                     DispatchQueue.main.async { self.onFinal?(firstPart) }
                 }
-            } else if accumulatedFinal.count >= 280 {
+            } else if accumulatedFinal.count >= 230 {
                 flushAccumulatedLocked()
                 return
             }
@@ -288,13 +335,25 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
     }
 
     private static func endsWithSentencePunct(_ s: String) -> Bool {
-        guard let last = s.last else { return false }
+        guard let last = s.trimmingCharacters(in: .whitespacesAndNewlines).last else { return false }
         return ".?!。？！".contains(last)
     }
 
-    private static func endsWithDanglingWord(_ s: String) -> Bool {
+    private static func isCompleteStandaloneShortReply(_ s: String) -> Bool {
+        let clean = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: .punctuationCharacters)
+            .lowercased()
+        return standaloneShortReplies.contains(clean)
+    }
+
+    /// True if the phrase ends mid-thought (trailing comma/colon, or Italian/English dangling connector/auxiliary verb)
+    private static func endsIncompletely(_ s: String) -> Bool {
         let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let lastWord = trimmed.split(separator: " ").last else { return false }
+        guard let lastChar = trimmed.last else { return false }
+        if ",;:，；：-—".contains(lastChar) {
+            return true
+        }
+        guard let lastWord = trimmed.split(whereSeparator: \.isWhitespace).last else { return false }
         let clean = lastWord.lowercased().trimmingCharacters(in: .punctuationCharacters)
         return italianDanglingEndWords.contains(clean)
     }
@@ -309,8 +368,17 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
             count += 1
             let nextIdx = text.index(after: idx)
             if count >= minChars && ".?!。？！".contains(ch) {
-                // Must be end of string or followed by whitespace (avoid decimals like 3.14)
+                // Must be end of string or followed by whitespace (avoid decimals like 3.14 & Italian abbreviations like prof. / es. / ecc.)
                 if nextIdx == text.endIndex || text[nextIdx].isWhitespace {
+                    if ch == "." {
+                        let prefixSlice = text[..<idx]
+                        let lastTok = prefixSlice.split(whereSeparator: \.isWhitespace).last.map { $0.lowercased() } ?? ""
+                        let abbrevs: Set<String> = ["es", "ecc", "prof", "dott", "sig", "sig.ra", "n", "art", "pag", "cap", "vol", "fig", "ca", "c", "dr", "mr", "ms"]
+                        if abbrevs.contains(lastTok) {
+                            idx = nextIdx
+                            continue
+                        }
+                    }
                     return nextIdx
                 }
             }

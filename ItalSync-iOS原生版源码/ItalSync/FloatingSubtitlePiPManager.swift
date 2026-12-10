@@ -101,7 +101,10 @@ final class FloatingSubtitlePiPManager: NSObject, ObservableObject {
 
     private func renderFrame(force: Bool) {
         let now = Date()
-        if !force && now.timeIntervalSince(lastRenderAt) < 0.08 {
+        // When PiP window is visible: 5fps (0.20s) is silky smooth for reading.
+        // When user is inside the app (PiP closed): only prime once every 2.0s to save massive CPU/heat!
+        let minInterval: TimeInterval = isPiPActive ? 0.20 : 2.0
+        if !force && now.timeIntervalSince(lastRenderAt) < minInterval {
             return
         }
         lastRenderAt = now

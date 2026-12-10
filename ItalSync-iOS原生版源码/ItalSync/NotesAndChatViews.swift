@@ -251,13 +251,34 @@ struct HomeDashboardView: View {
     @State private var homeTab = 0 // 0=录音首页, 1=历史文件夹
     @State private var selectedDirection: DirectionMode = .itToZh
     @State private var searchText = ""
+    @State private var selectedFolderFilter: String = "ALL" // "ALL", "UNFILED", or folder.id
+    @State private var showCreateFolderAlert = false
+    @State private var newFolderName = ""
+    @State private var renamingFolder: CourseFolder? = nil
+    @State private var renameFolderDraft = ""
 
     private let pageBg = Color(red: 0.955, green: 0.96, blue: 0.972)
+    private let folderColors: [Color] = [
+        Color(red: 0.22, green: 0.48, blue: 0.96),
+        Color(red: 0.52, green: 0.38, blue: 0.88),
+        Color(red: 0.14, green: 0.68, blue: 0.54),
+        Color(red: 0.92, green: 0.54, blue: 0.20),
+        Color(red: 0.86, green: 0.34, blue: 0.56)
+    ]
 
     private var filtered: [LectureSession] {
+        let base: [LectureSession]
+        switch selectedFolderFilter {
+        case "ALL":
+            base = vm.sessions
+        case "UNFILED":
+            base = vm.sessions.filter { $0.folderId == nil }
+        default:
+            base = vm.sessions.filter { $0.folderId == selectedFolderFilter }
+        }
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return vm.sessions }
-        return vm.sessions.filter { s in
+        guard !q.isEmpty else { return base }
+        return base.filter { s in
             s.title.lowercased().contains(q) ||
             s.segments.contains(where: { $0.original.lowercased().contains(q) || $0.translation.lowercased().contains(q) })
         }
@@ -411,65 +432,231 @@ struct HomeDashboardView: View {
 
     private var sessionsFolderView: some View {
         NavigationStack {
-            ScrollView {
-                LazyVStack(spacing: 12) {
-                    ForEach(filtered) { s in
-                        Button {
-                            onSelectSession(s.id)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack {
-                                    Text(s.title)
-                                        .font(.system(size: 15, weight: .semibold))
-                                        .foregroundStyle(Color(white: 0.10))
-                                        .lineLimit(1)
-                                    Spacer()
-                                    if s.notes != nil {
-                                        Text("已出笔记")
-                                            .font(.caption2.bold())
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 3)
-                                            .background(Color.green.opacity(0.12))
-                                            .foregroundStyle(Color(red: 0.12, green: 0.65, blue: 0.45))
-                                            .clipShape(Capsule())
-                                    }
-                                }
+            VStack(spacing: 0) {
+                folderFilterStrip
 
-                                if let last = s.segments.last {
-                                    Text(last.translation)
-                                        .font(.system(size: 13))
-                                        .foregroundStyle(Color(white: 0.45))
-                                        .lineLimit(2)
-                                }
-
-                                HStack(spacing: 12) {
-                                    Text(s.createdAt.formatted(date: .abbreviated, time: .shortened))
-                                    Text("\(s.segments.count) 条字幕")
-                                }
-                                .font(.caption)
-                                .foregroundStyle(Color(white: 0.58))
+                ScrollView {
+                    LazyVStack(spacing: 12) {
+                        if filtered.isEmpty {
+                            VStack(spacing: 10) {
+                                Image(systemName: "folder")
+                                    .font(.system(size: 36))
+                                    .foregroundStyle(Color(white: 0.72))
+                                Text("该文件夹暂时没有课程记录")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
                             }
-                            .padding(16)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.white)
-                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                            .shadow(color: Color.black.opacity(0.035), radius: 8, y: 2)
-                        }
-                        .contextMenu {
-                            if vm.sessions.count > 1 {
-                                Button("删除课程", role: .destructive) {
-                                    vm.deleteSession(s.id)
-                                }
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 60)
+                        } else {
+                            ForEach(filtered) { s in
+                                sessionCardRow(s)
                             }
                         }
                     }
+                    .padding(16)
                 }
-                .padding(16)
             }
             .background(pageBg)
             .navigationTitle("课堂文件夹")
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $searchText, prompt: "搜索课程或意大利语关键词")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        newFolderName = ""
+                        showCreateFolderAlert = true
+                    } label: {
+                        Image(systemName: "folder.badge.plus")
+                    }
+                }
+            }
+            .alert("新建课程文件夹", isPresented: $showCreateFolderAlert) {
+                TextField("例如：雕塑课、艺术史、素描", text: $newFolderName)
+                Button("取消", role: .cancel) { newFolderName = "" }
+                Button("创建") {
+                    if let created = vm.createFolder(name: newFolderName) {
+                        selectedFolderFilter = created.id
+                    }
+                    newFolderName = ""
+                }
+            }
+            .alert("重命名文件夹", isPresented: Binding(
+                get: { renamingFolder != nil },
+                set: { if !$0 { renamingFolder = nil } }
+            )) {
+                TextField("文件夹名称", text: $renameFolderDraft)
+                Button("取消", role: .cancel) { renamingFolder = nil }
+                Button("保存") {
+                    if let f = renamingFolder {
+                        vm.renameFolder(f.id, name: renameFolderDraft)
+                    }
+                    renamingFolder = nil
+                }
+            }
+        }
+    }
+
+    private var folderFilterStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                folderPill(id: "ALL", title: "全部", count: vm.sessions.count, accent: Color(white: 0.15))
+
+                let unfiledCount = vm.sessions.filter { $0.folderId == nil }.count
+                folderPill(id: "UNFILED", title: "未分类", count: unfiledCount, accent: Color(white: 0.45))
+
+                ForEach(vm.folders) { f in
+                    let count = vm.sessions.filter { $0.folderId == f.id }.count
+                    let col = folderColors[f.colorIndex % folderColors.count]
+                    folderPill(id: f.id, title: f.name, count: count, accent: col)
+                        .contextMenu {
+                            Button {
+                                renameFolderDraft = f.name
+                                renamingFolder = f
+                            } label: {
+                                Label("重命名文件夹", systemImage: "pencil")
+                            }
+                            Button(role: .destructive) {
+                                if selectedFolderFilter == f.id { selectedFolderFilter = "ALL" }
+                                vm.deleteFolder(f.id)
+                            } label: {
+                                Label("删除文件夹（课程移至未分类）", systemImage: "trash")
+                            }
+                        }
+                }
+
+                Button {
+                    newFolderName = ""
+                    showCreateFolderAlert = true
+                } label: {
+                    Label("新建", systemImage: "plus")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color(red: 0.20, green: 0.48, blue: 0.96))
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 7)
+                        .background(Color.blue.opacity(0.09))
+                        .clipShape(Capsule())
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+        }
+        .background(pageBg)
+    }
+
+    private func folderPill(id: String, title: String, count: Int, accent: Color) -> some View {
+        let isSelected = (selectedFolderFilter == id)
+        return Button {
+            withAnimation(.easeInOut(duration: 0.16)) {
+                selectedFolderFilter = id
+            }
+        } label: {
+            HStack(spacing: 5) {
+                if id != "ALL" && id != "UNFILED" {
+                    Circle().fill(isSelected ? Color.white : accent).frame(width: 6, height: 6)
+                }
+                Text(title)
+                    .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                Text("\(count)")
+                    .font(.system(size: 11, weight: .medium))
+                    .opacity(0.75)
+            }
+            .foregroundStyle(isSelected ? Color.white : Color(white: 0.22))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(isSelected ? accent : Color.white)
+            .clipShape(Capsule())
+            .shadow(color: Color.black.opacity(0.035), radius: 4, y: 1)
+        }
+    }
+
+    @ViewBuilder
+    private func sessionCardRow(_ s: LectureSession) -> some View {
+        let folderObj = vm.folder(for: s)
+        let folderColor = folderObj.map { folderColors[$0.colorIndex % folderColors.count] } ?? Color(white: 0.52)
+
+        Button {
+            onSelectSession(s.id)
+        } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Text(s.title)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(Color(white: 0.10))
+                        .lineLimit(1)
+                    Spacer()
+                    if !s.audioFileNames.isEmpty {
+                        Label("录音", systemImage: "waveform")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(Color.blue.opacity(0.10))
+                            .foregroundStyle(Color(red: 0.18, green: 0.48, blue: 0.96))
+                            .clipShape(Capsule())
+                    }
+                    if s.notes != nil {
+                        Text("已出笔记")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(Color.green.opacity(0.12))
+                            .foregroundStyle(Color(red: 0.12, green: 0.65, blue: 0.45))
+                            .clipShape(Capsule())
+                    }
+                }
+
+                if let last = s.segments.last {
+                    Text(last.translation)
+                        .font(.system(size: 13))
+                        .foregroundStyle(Color(white: 0.45))
+                        .lineLimit(2)
+                }
+
+                HStack(spacing: 10) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "folder.fill")
+                            .font(.system(size: 10))
+                        Text(folderObj?.name ?? "未分类")
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(folderColor)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(folderColor.opacity(0.10))
+                    .clipShape(Capsule())
+
+                    Text(s.createdAt.formatted(date: .abbreviated, time: .shortened))
+                    Text("\(s.segments.count) 条字幕")
+                }
+                .font(.caption)
+                .foregroundStyle(Color(white: 0.58))
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.white)
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .shadow(color: Color.black.opacity(0.035), radius: 8, y: 2)
+        }
+        .contextMenu {
+            Menu("归类到文件夹") {
+                Button {
+                    vm.moveSession(s.id, toFolder: nil)
+                } label: {
+                    Label("未分类", systemImage: s.folderId == nil ? "checkmark" : "folder")
+                }
+                ForEach(vm.folders) { f in
+                    Button {
+                        vm.moveSession(s.id, toFolder: f.id)
+                    } label: {
+                        Label(f.name, systemImage: s.folderId == f.id ? "checkmark" : "folder.fill")
+                    }
+                }
+            }
+            if vm.sessions.count > 1 {
+                Button("删除课程", role: .destructive) {
+                    vm.deleteSession(s.id)
+                }
+            }
         }
     }
 

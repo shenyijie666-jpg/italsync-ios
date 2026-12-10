@@ -13,6 +13,7 @@ struct LiveTranscriptView: View {
     @State private var speakerNameDraft = ""
     @State private var autoFollow = true
     @State private var quickQuestion = ""
+    @State private var lastScrollAt: Date = .distantPast
 
     private let pageBg = Color(red: 0.955, green: 0.96, blue: 0.972)
     private let speakerColors: [Color] = [
@@ -38,6 +39,11 @@ struct LiveTranscriptView: View {
     var body: some View {
         VStack(spacing: 0) {
             compactToolStrip
+            if !vm.isRecording && !vm.activeSession.audioFileNames.isEmpty {
+                LectureAudioPlayerBar(player: vm.audioPlayer)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 6)
+            }
             errorBannerView
             transcriptScrollArea
             floatingAIBottomDock
@@ -202,13 +208,13 @@ struct LiveTranscriptView: View {
                     if autoFollow { scrollToBottom(proxy: proxy, animated: false) }
                 }
                 .onChange(of: vm.activeSession.segments.last?.translation) { _, _ in
-                    if autoFollow { proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom) }
+                    if autoFollow { throttledScrollToBottom(proxy: proxy) }
                 }
                 .onChange(of: vm.interimOriginal) { _, _ in
-                    if autoFollow { proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom) }
+                    if autoFollow { throttledScrollToBottom(proxy: proxy) }
                 }
                 .onChange(of: vm.interimTranslation) { _, _ in
-                    if autoFollow { proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom) }
+                    if autoFollow { throttledScrollToBottom(proxy: proxy) }
                 }
 
                 if !autoFollow && !visibleSegments.isEmpty {
@@ -409,9 +415,12 @@ struct LiveTranscriptView: View {
         VStack(alignment: .leading, spacing: 10) {
             if !vm.interimOriginal.isEmpty {
                 if displayMode != .zhOnly {
-                    liveItalianTextView
-                        .font(.system(size: origFontSize + 1, weight: .medium))
-                        .lineSpacing(4)
+                    SmoothItalianLiveText(
+                        fullText: vm.interimOriginal,
+                        stableCount: vm.interimStableOriginal.count,
+                        fontSize: origFontSize + 1
+                    )
+                    .lineSpacing(4)
                 }
 
                 if displayMode != .itOnly {
@@ -552,6 +561,13 @@ struct LiveTranscriptView: View {
         )
     }
 
+    private func throttledScrollToBottom(proxy: ScrollViewProxy) {
+        let now = Date()
+        guard now.timeIntervalSince(lastScrollAt) >= 0.22 else { return }
+        lastScrollAt = now
+        proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
+    }
+
     private func scrollToBottom(proxy: ScrollViewProxy, animated: Bool) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
             if animated {
@@ -566,6 +582,93 @@ struct LiveTranscriptView: View {
 
     private func formatSec(_ sec: Int) -> String {
         String(format: "%02d:%02d", sec / 60, sec % 60)
+    }
+}
+
+/// Sleek white card audio player for saved lecture `.m4a` recordings (supports speed & export)
+private struct LectureAudioPlayerBar: View {
+    @ObservedObject var player: LectureAudioPlayer
+
+    private var rateLabel: String {
+        player.playbackRate == floor(player.playbackRate)
+            ? String(format: "%.0fx", player.playbackRate)
+            : String(format: "%.2gx", player.playbackRate)
+    }
+
+    var body: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 10) {
+                Button {
+                    player.togglePlay()
+                } label: {
+                    Image(systemName: player.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                        .font(.system(size: 28))
+                        .foregroundStyle(Color(red: 0.18, green: 0.48, blue: 0.98))
+                }
+
+                VStack(spacing: 2) {
+                    Slider(
+                        value: Binding(
+                            get: { player.currentTime },
+                            set: { player.seek(to: $0) }
+                        ),
+                        in: 0...max(player.duration, 0.1)
+                    )
+                    .tint(Color(red: 0.18, green: 0.48, blue: 0.98))
+
+                    HStack {
+                        Text(formatTime(player.currentTime))
+                        Spacer()
+                        if player.loadedFileNames.count > 1 {
+                            Menu("录音 \(player.selectedIndex + 1)/\(player.loadedFileNames.count)") {
+                                ForEach(0..<player.loadedFileNames.count, id: \.self) { idx in
+                                    Button("录音片段 \(idx + 1)") {
+                                        player.selectPart(idx)
+                                    }
+                                }
+                            }
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Color(red: 0.18, green: 0.48, blue: 0.98))
+                            Spacer()
+                        }
+                        Text(formatTime(player.duration))
+                    }
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                }
+
+                Button {
+                    player.cycleRate()
+                } label: {
+                    Text(rateLabel)
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Color(white: 0.25))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Color(red: 0.945, green: 0.95, blue: 0.965))
+                        .clipShape(Capsule())
+                }
+
+                if let fileURL = player.currentFileURL {
+                    ShareLink(item: fileURL) {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(Color(white: 0.35))
+                            .frame(width: 28, height: 28)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color.white)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .shadow(color: Color.black.opacity(0.035), radius: 6, y: 2)
+    }
+
+    private func formatTime(_ t: TimeInterval) -> String {
+        let sec = max(0, Int(t))
+        return String(format: "%02d:%02d", sec / 60, sec % 60)
     }
 }
 
@@ -591,6 +694,53 @@ private struct LiveEqualizerBars: View {
     }
 }
 
+/// Smooth character-by-character Italian live revealer with stable (dark) vs forming (soft gray) contrast
+private struct SmoothItalianLiveText: View {
+    let fullText: String
+    let stableCount: Int
+    let fontSize: CGFloat
+
+    @State private var shownCount: Int = 0
+    private let tick = Timer.publish(every: 0.032, on: .main, in: .common).autoconnect()
+
+    private var renderedText: Text {
+        let clampedShown = min(shownCount, fullText.count)
+        let visible = clampedShown >= fullText.count ? fullText : String(fullText.prefix(max(1, clampedShown)))
+        let darkCount = min(stableCount, visible.count)
+        if darkCount <= 0 {
+            return Text(visible).foregroundColor(Color(white: 0.56))
+        }
+        if darkCount >= visible.count {
+            return Text(visible).foregroundColor(Color(white: 0.14))
+        }
+        let darkPart = String(visible.prefix(darkCount))
+        let lightPart = String(visible.dropFirst(darkCount))
+        return Text(darkPart).foregroundColor(Color(white: 0.14))
+            + Text(lightPart).foregroundColor(Color(white: 0.62))
+    }
+
+    var body: some View {
+        renderedText
+            .font(.system(size: fontSize, weight: .medium))
+            .onAppear {
+                shownCount = min(fullText.count, 6)
+            }
+            .onChange(of: fullText) { _, newVal in
+                if newVal.isEmpty {
+                    shownCount = 0
+                } else if newVal.count < shownCount {
+                    shownCount = newVal.count
+                }
+            }
+            .onReceive(tick) { _ in
+                guard shownCount < fullText.count else { return }
+                let backlog = fullText.count - shownCount
+                let step = backlog > 24 ? 5 : (backlog > 10 ? 3 : 2)
+                shownCount = min(fullText.count, shownCount + step)
+            }
+    }
+}
+
 /// Smooth character-by-character live text revealer: eliminates chunky 2-3 word jumps
 /// so incoming words glide smoothly onto the screen like water.
 private struct SmoothStreamingText: View {
@@ -600,7 +750,7 @@ private struct SmoothStreamingText: View {
     let color: Color
 
     @State private var shownCount: Int = 0
-    private let tick = Timer.publish(every: 0.022, on: .main, in: .common).autoconnect()
+    private let tick = Timer.publish(every: 0.035, on: .main, in: .common).autoconnect()
 
     private var visibleText: String {
         if shownCount >= targetText.count { return targetText }

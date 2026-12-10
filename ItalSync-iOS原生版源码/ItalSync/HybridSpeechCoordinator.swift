@@ -271,14 +271,14 @@ final class HybridSpeechCoordinator: NSObject {
         stopSharedAudioEngine()
         hpPrevIn = 0
         hpPrevOut = 0
-        agcGain = 3.0
+        agcGain = 2.0
         do {
             let session = AVAudioSession.sharedInstance()
-            // `.videoChat` enables Apple's hardware far-field classroom mic boost + noise suppression + echo cancellation,
-            // while remaining 100% compatible with PiP floating subtitle window!
+            // `.voiceChat` + hardware VPIO enables Apple's deep neural/DSP voice isolation,
+            // outdoor noise suppression, echo cancellation, and full PiP floating window compatibility.
             try session.setCategory(
                 .playAndRecord,
-                mode: .videoChat,
+                mode: .voiceChat,
                 options: [.mixWithOthers, .defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
             )
             try session.setActive(true, options: .notifyOthersOnDeactivation)
@@ -288,6 +288,9 @@ final class HybridSpeechCoordinator: NSObject {
         }
 
         let inputNode = audioEngine.inputNode
+        if !inputNode.isVoiceProcessingEnabled {
+            try? inputNode.setVoiceProcessingEnabled(true)
+        }
         let hwFormat = inputNode.outputFormat(forBus: 0)
         let inputRate = hwFormat.sampleRate > 0 ? hwFormat.sampleRate : 48000.0
         let step = inputRate / 16000.0
@@ -302,7 +305,7 @@ final class HybridSpeechCoordinator: NSObject {
             var hpFloats = [Float](repeating: 0, count: outCount)
             var rawSumSq: Float = 0
 
-            // Stage 1: Stateless linear resampler to 16kHz + 100Hz High-Pass Filter (strips classroom AC/rumble)
+            // Stage 1: Stateless linear resampler to 16kHz + 120Hz High-Pass Filter (strips wind, AC, street rumble)
             var prevIn = self.hpPrevIn
             var prevOut = self.hpPrevOut
             for i in 0..<outCount {
@@ -311,7 +314,7 @@ final class HybridSpeechCoordinator: NSObject {
                 let idx1 = min(idx0 + 1, inCount - 1)
                 let frac = Float(srcPos - Double(idx0))
                 let x = floatPtr[idx0] * (1.0 - frac) + floatPtr[idx1] * frac
-                let y = 0.96 * (prevOut + x - prevIn)
+                let y = 0.953 * (prevOut + x - prevIn)
                 prevIn = x
                 prevOut = y
                 hpFloats[i] = y
@@ -322,16 +325,18 @@ final class HybridSpeechCoordinator: NSObject {
 
             let rawRms = sqrt(rawSumSq / Float(outCount))
 
-            // Stage 2: Classroom Far-Field Loudness Normalization (AGC up to +25 dB) + Soft Limiter
-            let targetRms: Float = 0.14
-            if rawRms > 0.0015 {
-                let desiredGain = min(18.0, max(1.0, targetRms / rawRms))
-                let alpha: Float = desiredGain < self.agcGain ? 0.28 : 0.08
+            // Stage 2: Noise-Aware Smart AGC (boosts quiet far-field classroom voices up to 8x,
+            // without amplifying loud outdoor street noise!)
+            let targetRms: Float = 0.12
+            if rawRms > 0.0012 {
+                let desiredGain: Float = rawRms < 0.05
+                    ? min(8.0, max(1.0, targetRms / rawRms))
+                    : min(2.0, max(1.0, targetRms / rawRms))
+                let alpha: Float = desiredGain < self.agcGain ? 0.30 : 0.07
                 self.agcGain = self.agcGain + alpha * (desiredGain - self.agcGain)
                 self.voiceBuffersSinceTranscript += 1
             } else {
-                // Gentle decay back toward baseline in pure silence (avoid boosting static hiss)
-                self.agcGain = self.agcGain + 0.02 * (2.0 - self.agcGain)
+                self.agcGain = self.agcGain + 0.03 * (1.5 - self.agcGain)
             }
 
             let gain = self.agcGain
@@ -340,7 +345,6 @@ final class HybridSpeechCoordinator: NSObject {
             var outSumSq: Float = 0
 
             for i in 0..<outCount {
-                // Soft-knee tanh limiter prevents harsh clipping on sudden loud noises
                 let boosted = tanhf(hpFloats[i] * gain)
                 floats[i] = boosted
                 outSumSq += boosted * boosted

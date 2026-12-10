@@ -42,8 +42,15 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
             guard let self else { return }
             self.lastConnectApiKey = apiKey
             self.lastConnectDirection = direction
-            self.triedNova2Fallback = true
-            self.openSocketLocked(apiKey: apiKey, direction: direction, model: "nova-2")
+            // Nova-3 officially supports Italian (`it`) with superior noisy/outdoor accuracy!
+            // If handshake ever fails, `didCompleteWithError` auto-falls back to `nova-2` in 0s.
+            if direction == .itToZh {
+                self.triedNova2Fallback = false
+                self.openSocketLocked(apiKey: apiKey, direction: direction, model: "nova-3")
+            } else {
+                self.triedNova2Fallback = true
+                self.openSocketLocked(apiKey: apiKey, direction: direction, model: "nova-2")
+            }
         }
     }
 
@@ -141,8 +148,8 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
 
     private func drainSendQueueLocked() {
         guard isConnected, !isSending, let wsTask = task else { return }
-        // 100ms (3200 bytes) frames: resilient on weak classroom Wi-Fi/5G while staying ultra-responsive
-        guard pendingAudio.count >= 3200 else { return }
+        // 40ms (1280 bytes) frames: ultra-responsive word emergence while remaining resilient on classroom 5G/Wi-Fi
+        guard pendingAudio.count >= 1280 else { return }
 
         let chunk = pendingAudio
         pendingAudio.removeAll(keepingCapacity: true)

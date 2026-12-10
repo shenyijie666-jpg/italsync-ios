@@ -419,10 +419,13 @@ struct LiveTranscriptView: View {
                         AnimatedEllipsisView(color: Color(white: 0.45))
                             .padding(.vertical, 4)
                     } else {
-                        Text(vm.interimTranslation)
-                            .font(.system(size: transFontSize + 0.5, weight: .semibold))
-                            .foregroundStyle(Color(white: 0.06))
-                            .lineSpacing(5)
+                        SmoothStreamingText(
+                            targetText: vm.interimTranslation,
+                            fontSize: transFontSize + 0.5,
+                            weight: .semibold,
+                            color: Color(white: 0.06)
+                        )
+                        .lineSpacing(5)
                     }
                 }
             } else {
@@ -585,6 +588,48 @@ private struct LiveEqualizerBars: View {
         }
         .frame(height: 16, alignment: .bottom)
         .animation(.easeOut(duration: 0.1), value: level)
+    }
+}
+
+/// Smooth character-by-character live text revealer: eliminates chunky 2-3 word jumps
+/// so incoming words glide smoothly onto the screen like water.
+private struct SmoothStreamingText: View {
+    let targetText: String
+    let fontSize: CGFloat
+    let weight: Font.Weight
+    let color: Color
+
+    @State private var shownCount: Int = 0
+    private let tick = Timer.publish(every: 0.022, on: .main, in: .common).autoconnect()
+
+    private var visibleText: String {
+        if shownCount >= targetText.count { return targetText }
+        return String(targetText.prefix(max(1, shownCount)))
+    }
+
+    var body: some View {
+        Text(visibleText)
+            .font(.system(size: fontSize, weight: weight))
+            .foregroundStyle(color)
+            .onAppear {
+                shownCount = min(targetText.count, 3)
+            }
+            .onChange(of: targetText) { oldVal, newVal in
+                if newVal.isEmpty {
+                    shownCount = 0
+                } else if newVal.count < shownCount {
+                    shownCount = newVal.count
+                } else if !newVal.hasPrefix(String(oldVal.prefix(min(oldVal.count, 4)))) {
+                    // Brand-new phrase or major rewrite: jump smoothly close to new prefix
+                    shownCount = max(1, newVal.count - 4)
+                }
+            }
+            .onReceive(tick) { _ in
+                guard shownCount < targetText.count else { return }
+                let backlog = targetText.count - shownCount
+                let step = backlog > 14 ? 3 : (backlog > 6 ? 2 : 1)
+                shownCount = min(targetText.count, shownCount + step)
+            }
     }
 }
 

@@ -458,16 +458,16 @@ final class LectureViewModel: ObservableObject {
             self.interimUnstableTail = tailText
             self.refreshFloatingSubtitle()
 
-            // 3. Immediately translate whenever the stable semantic prefix has meaningful content
-            if !stableText.isEmpty, let uid = self.activeUtteranceId {
-                self.dispatchInterimTranslation(text: stableText, utteranceId: uid, revision: self.interimRevision)
+            // 3. Zero-holdback live translation: dispatch full `text` immediately so words NEVER clump 2-3 at a time!
+            if let uid = self.activeUtteranceId {
+                self.dispatchInterimTranslation(text: text, utteranceId: uid, revision: self.interimRevision)
             }
 
-            // 4. Short 0.40s stability flush: if speaker pauses mid-clause, promote the trailing words so nothing stalls
+            // 4. Short 0.35s stability flush: promote trailing gray words to dark stable text when speaker pauses
             self.stabilityFlushTimer?.invalidate()
             let curUid = self.activeUtteranceId
             let curRev = self.interimRevision
-            self.stabilityFlushTimer = Timer.scheduledTimer(withTimeInterval: 0.40, repeats: false) { [weak self] _ in
+            self.stabilityFlushTimer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: false) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self,
                           let uid = curUid,
@@ -476,7 +476,6 @@ final class LectureViewModel: ObservableObject {
                           !self.interimOriginal.isEmpty else { return }
                     self.interimStableOriginal = self.interimOriginal
                     self.interimUnstableTail = ""
-                    self.dispatchInterimTranslation(text: self.interimOriginal, utteranceId: uid, revision: curRev)
                 }
             }
         }

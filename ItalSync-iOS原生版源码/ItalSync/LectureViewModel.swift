@@ -211,18 +211,11 @@ final class LectureViewModel: ObservableObject {
                         }
                     }
                 } else {
-                    // Dual-engine racing:
-                    // - When instantLocalPreview is ON: Apple 0.05s immediately paints every new word
-                    //   whenever DeepSeek hasn't caught up to the latest revision yet (and never shortens text).
-                    // - When OFF: Apple only fills the initial empty preview before AI arrives.
-                    if !interimOriginal.isEmpty {
-                        if settings.instantLocalPreview {
-                            if interimGeminiAppliedRevision < interimRevision &&
-                                (interimTranslation.isEmpty || translated.count >= max(1, interimTranslation.count - 2)) {
-                                interimTranslation = translated
-                                refreshFloatingSubtitle()
-                            }
-                        } else if interimGeminiAppliedRevision == 0 {
+                    // Zero tug-of-war rule:
+                    // Apple 0.05s local translation ONLY fills the initial instant preview before AI has spoken
+                    // (or when AI key is empty / offline). Once AI owns the utterance, Apple NEVER overwrites it!
+                    if !interimOriginal.isEmpty && interimGeminiAppliedRevision == 0 {
+                        if settings.instantLocalPreview || settings.activeAiKey.isEmpty || interimTranslation.isEmpty {
                             interimTranslation = translated
                             refreshFloatingSubtitle()
                         }
@@ -360,7 +353,8 @@ final class LectureViewModel: ObservableObject {
         let baseUrl = settings.deepseekBaseUrl
         let dir = activeSession.direction
         let items = activeGlossary?.items ?? []
-        let existingLen = interimTranslation.count
+        let existingPrefix = interimTranslation.trimmingCharacters(in: .whitespacesAndNewlines)
+        let existingLen = existingPrefix.count
 
         interimGeminiTask = Task { [weak self] in
             guard let self else { return }
@@ -373,6 +367,7 @@ final class LectureViewModel: ObservableObject {
                     glossary: items,
                     recentContext: "",
                     fastPreview: true,
+                    lockedPrefix: existingPrefix,
                     provider: provider,
                     baseUrl: baseUrl
                 ) { [weak self] partial in

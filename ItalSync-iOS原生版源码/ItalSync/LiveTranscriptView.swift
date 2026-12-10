@@ -614,14 +614,11 @@ private struct SmoothStreamingText: View {
             .onAppear {
                 shownCount = min(targetText.count, 3)
             }
-            .onChange(of: targetText) { oldVal, newVal in
+            .onChange(of: targetText) { _, newVal in
                 if newVal.isEmpty {
                     shownCount = 0
                 } else if newVal.count < shownCount {
                     shownCount = newVal.count
-                } else if !newVal.hasPrefix(String(oldVal.prefix(min(oldVal.count, 4)))) {
-                    // Brand-new phrase or major rewrite: jump smoothly close to new prefix
-                    shownCount = max(1, newVal.count - 4)
                 }
             }
             .onReceive(tick) { _ in

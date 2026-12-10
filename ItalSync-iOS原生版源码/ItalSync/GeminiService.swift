@@ -63,6 +63,7 @@ enum GeminiService {
         glossary: [GlossaryItem],
         recentContext: String,
         fastPreview: Bool = false,
+        lockedPrefix: String = "",
         provider: AIProvider = .gemini,
         baseUrl: String = "https://api.deepseek.com/v1",
         onToken: @escaping @MainActor (String) -> Void
@@ -74,16 +75,24 @@ enum GeminiService {
             let glossHint = matchedGloss.isEmpty
                 ? ""
                 : " 词表:" + matchedGloss.map { "\($0.italian)=\($0.chinese)" }.joined(separator: ";")
+            let prefixHint = lockedPrefix.isEmpty
+                ? ""
+                : " 尽量保留已有译文开头并顺畅向后补充新词，不要推翻重写前半句。"
             sysPrompt = direction == .zhToIt
-                ? "中译意，只输出意大利语，禁止解释。\(glossHint)"
-                : "意译中，自然流畅，半句直译，只输出纯简体中文，禁止思考或解释。\(glossHint)"
+                ? "中译意，只输出意大利语，禁止解释。\(glossHint)\(prefixHint)"
+                : "意译中，自然流畅，只输出纯简体中文，禁止思考或解释。\(glossHint)\(prefixHint)"
         } else {
             sysPrompt = buildLivePrompt(direction: direction, glossary: glossary, recentContext: recentContext)
         }
 
-        let userPayload = (!fastPreview && !recentContext.isEmpty)
-            ? "<context>\(String(recentContext.suffix(90)))</context>\n<translate>\(original)</translate>"
-            : original
+        let userPayload: String
+        if fastPreview && !lockedPrefix.isEmpty {
+            userPayload = "原文：\(original)\n已有译文开头：\(lockedPrefix)\n请输出完整顺畅的译文（尽量沿用开头向后接续）："
+        } else if !fastPreview && !recentContext.isEmpty {
+            userPayload = "<context>\(String(recentContext.suffix(90)))</context>\n<translate>\(original)</translate>"
+        } else {
+            userPayload = original
+        }
 
         if provider == .deepseek {
             return try await streamDeepSeek(

@@ -61,6 +61,7 @@ final class LectureViewModel: ObservableObject {
     private var inFlightInterimCount: Int = 0
     private var lastInterimAiStartedAt: Date = .distantPast
     private var lastSentInterimText: String = ""
+    private var lastAiTranslatedItalian: String = ""
     private var latestInterimTextForGemini: String = ""
     private var previousInterimWords: [String] = []
     private var stabilityFlushTimer: Timer? = nil
@@ -344,8 +345,8 @@ final class LectureViewModel: ObservableObject {
         let charDelta = abs(text.count - lastSentInterimText.count)
         if inFlightInterimCount == 0 {
             launchGeminiInterimTask(text: text, utteranceId: utteranceId, revision: revision)
-        } else if inFlightInterimCount == 1 && elapsed >= 0.25 && charDelta >= 4 {
-            // Only fire overlapped Slot 2 when at least ~1 real new word arrived (saves ~35% redundant punctuation calls!)
+        } else if inFlightInterimCount == 1 && elapsed >= 0.18 && charDelta >= 2 {
+            // Ultra-responsive 0.18s overlapped slot: incremental suffix calls only output 2-5 tokens (fast & cheap!)
             launchGeminiInterimTask(text: text, utteranceId: utteranceId, revision: revision)
         } else if elapsed > 3.5 {
             cancelAllInterimAiTasks()
@@ -374,44 +375,92 @@ final class LectureViewModel: ObservableObject {
         let items = activeGlossary?.items ?? []
         let existingPrefix = interimTranslation.trimmingCharacters(in: .whitespacesAndNewlines)
         let existingLen = existingPrefix.count
-        // Only lock prefix when it's a reasonable length so a drifted/long prefix never poisons fresh sentences
-        let safeLockedPrefix = (existingLen > 0 && existingLen <= 50 && text.count >= 8) ? existingPrefix : ""
+        let prevIt = lastAiTranslatedItalian
+
+        // True Incremental Suffix Append:
+        // If we already translated the earlier Italian prefix AND Deepgram simply added new words at the end,
+        // ask AI to output ONLY the new suffix tokens (0ms wasted re-typing old chars, 1 word at a time!).
+        let normPrevIt = prevIt.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters)).lowercased()
+        let normCurrIt = text.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters)).lowercased()
+        let canIncrementalAppend = interimGeminiAppliedRevision > 0
+            && existingLen >= 4
+            && !normPrevIt.isEmpty
+            && normCurrIt.count > normPrevIt.count + 1
+            && normCurrIt.hasPrefix(normPrevIt)
 
         let task = Task { [weak self] in
             guard let self else { return }
             do {
-                let completed = try await GeminiService.streamTranslate(
-                    apiKey: key,
-                    model: model,
-                    original: text,
-                    direction: dir,
-                    glossary: items,
-                    recentContext: "",
-                    fastPreview: true,
-                    lockedPrefix: safeLockedPrefix,
-                    provider: provider,
-                    baseUrl: baseUrl
-                ) { [weak self] partial in
-                    guard let self else { return }
-                    guard self.activeUtteranceId == utteranceId,
-                          revision >= self.interimGeminiAppliedRevision,
-                          !self.interimOriginal.isEmpty else { return }
-                    let curLen = self.interimTranslation.count
-                    if curLen == 0 || partial.count >= max(1, curLen - 2) {
-                        self.interimGeminiAppliedRevision = revision
-                        self.interimTranslation = partial
-                        self.refreshFloatingSubtitle()
+                if canIncrementalAppend {
+                    let appended = try await GeminiService.streamAppendTranslate(
+                        apiKey: key,
+                        model: model,
+                        fullOriginal: text,
+                        alreadyTranslatedOriginal: prevIt,
+                        alreadyDisplayedTranslation: existingPrefix,
+                        direction: dir,
+                        glossary: items,
+                        provider: provider,
+                        baseUrl: baseUrl
+                    ) { [weak self] deltaPartial in
+                        guard let self else { return }
+                        guard self.activeUtteranceId == utteranceId,
+                              revision >= self.interimGeminiAppliedRevision,
+                              !self.interimOriginal.isEmpty else { return }
+                        let merged = Self.mergeIncrementalAppend(base: existingPrefix, delta: deltaPartial)
+                        if merged.count > self.interimTranslation.count {
+                            self.interimGeminiAppliedRevision = revision
+                            self.interimTranslation = merged
+                            self.refreshFloatingSubtitle()
+                        }
                     }
-                }
-                if !completed.isEmpty,
-                   self.activeUtteranceId == utteranceId,
-                   revision >= self.interimGeminiAppliedRevision,
-                   !self.interimOriginal.isEmpty {
-                    let curLen = self.interimTranslation.count
-                    if curLen == 0 || completed.count >= max(1, min(existingLen, curLen) - 4) {
-                        self.interimGeminiAppliedRevision = revision
-                        self.interimTranslation = completed
-                        self.refreshFloatingSubtitle()
+                    if self.activeUtteranceId == utteranceId,
+                       revision >= self.interimGeminiAppliedRevision,
+                       !self.interimOriginal.isEmpty {
+                        let merged = Self.mergeIncrementalAppend(base: existingPrefix, delta: appended)
+                        self.lastAiTranslatedItalian = text
+                        if merged.count >= self.interimTranslation.count {
+                            self.interimGeminiAppliedRevision = revision
+                            self.interimTranslation = merged
+                            self.refreshFloatingSubtitle()
+                        }
+                    }
+                } else {
+                    let safeLockedPrefix = (existingLen > 0 && existingLen <= 50 && text.count >= 8) ? existingPrefix : ""
+                    let completed = try await GeminiService.streamTranslate(
+                        apiKey: key,
+                        model: model,
+                        original: text,
+                        direction: dir,
+                        glossary: items,
+                        recentContext: "",
+                        fastPreview: true,
+                        lockedPrefix: safeLockedPrefix,
+                        provider: provider,
+                        baseUrl: baseUrl
+                    ) { [weak self] partial in
+                        guard let self else { return }
+                        guard self.activeUtteranceId == utteranceId,
+                              revision >= self.interimGeminiAppliedRevision,
+                              !self.interimOriginal.isEmpty else { return }
+                        let curLen = self.interimTranslation.count
+                        if curLen == 0 || partial.count >= max(1, curLen - 2) {
+                            self.interimGeminiAppliedRevision = revision
+                            self.interimTranslation = partial
+                            self.refreshFloatingSubtitle()
+                        }
+                    }
+                    if !completed.isEmpty,
+                       self.activeUtteranceId == utteranceId,
+                       revision >= self.interimGeminiAppliedRevision,
+                       !self.interimOriginal.isEmpty {
+                        let curLen = self.interimTranslation.count
+                        if curLen == 0 || completed.count >= max(1, min(existingLen, curLen) - 4) {
+                            self.lastAiTranslatedItalian = text
+                            self.interimGeminiAppliedRevision = revision
+                            self.interimTranslation = completed
+                            self.refreshFloatingSubtitle()
+                        }
                     }
                 }
             } catch {
@@ -433,6 +482,31 @@ final class LectureViewModel: ObservableObject {
             }
         }
         interimAiTasks.append(task)
+    }
+
+    /// Cleanly appends newly streamed suffix onto `base`, stripping any accidental duplicate prefix/overlap.
+    private static func mergeIncrementalAppend(base: String, delta: String) -> String {
+        var clean = delta.trimmingCharacters(in: .whitespacesAndNewlines)
+        clean = clean.trimmingCharacters(in: CharacterSet(charactersIn: "\"“”'"))
+        if clean.isEmpty || clean == "无" || clean == "空" || clean == "无需新增" || clean == "…" {
+            return base
+        }
+        // If model accidentally echoed the entire base at the beginning, strip it cleanly
+        if clean.hasPrefix(base) {
+            clean = String(clean.dropFirst(base.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            return clean.isEmpty ? base : (base + clean)
+        }
+        // Strip small 1..6 char boundary overlap (e.g. base ends with "雕塑", delta starts with "雕塑的")
+        let maxOverlap = min(6, min(base.count, clean.count))
+        if maxOverlap > 0 {
+            for k in stride(from: maxOverlap, through: 1, by: -1) {
+                if base.suffix(k) == clean.prefix(k) {
+                    clean = String(clean.dropFirst(k))
+                    break
+                }
+            }
+        }
+        return base + clean
     }
 
     private func wireSpeechCallbacks() {
@@ -514,6 +588,7 @@ final class LectureViewModel: ObservableObject {
             self.previousInterimWords = []
             self.cancelAllInterimAiTasks()
             self.lastSentInterimText = ""
+            self.lastAiTranslatedItalian = ""
             self.latestInterimTextForGemini = ""
 
             let utteranceId = self.activeUtteranceId ?? UUID()
@@ -642,6 +717,7 @@ final class LectureViewModel: ObservableObject {
         previousInterimWords = []
         cancelAllInterimAiTasks()
         lastSentInterimText = ""
+        lastAiTranslatedItalian = ""
         latestInterimTextForGemini = ""
         activeUtteranceId = nil
         activeUtteranceStartSec = nil

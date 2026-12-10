@@ -177,8 +177,8 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
 
     private func drainSendQueueLocked() {
         guard isConnected, !isSending, let wsTask = task else { return }
-        // 40ms (1280 bytes) frames: ultra-responsive word emergence while remaining resilient on classroom 5G/Wi-Fi
-        guard pendingAudio.count >= 1280 else { return }
+        // 30ms (960 bytes) frames: razor-fast word emergence while remaining stable on classroom 5G/Wi-Fi
+        guard pendingAudio.count >= 960 else { return }
 
         let chunk = pendingAudio
         pendingAudio.removeAll(keepingCapacity: true)

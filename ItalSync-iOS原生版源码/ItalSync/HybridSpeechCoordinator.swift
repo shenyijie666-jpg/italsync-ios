@@ -330,7 +330,7 @@ final class HybridSpeechCoordinator: NSObject {
         let step = inputRate / 16000.0
 
         inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
+        inputNode.installTap(onBus: 0, bufferSize: 512, format: hwFormat) { [weak self] buffer, _ in
             guard let self, self.isRunning else { return }
             guard let floatPtr = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return }
             self.lastAudioTapAt = CFAbsoluteTimeGetCurrent()

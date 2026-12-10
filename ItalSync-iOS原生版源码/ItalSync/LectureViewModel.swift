@@ -70,6 +70,7 @@ final class LectureViewModel: ObservableObject {
     private let settingsKey = "italsync_native_settings_v1"
     private let glossariesKey = "italsync_native_glossaries_v1"
     private var saveDebounceTask: Task<Void, Never>? = nil
+    private var autoOrganizedSessionIds: Set<UUID> = []
 
     init() {
         loadAll()
@@ -558,6 +559,17 @@ final class LectureViewModel: ObservableObject {
             self.scheduleDebouncedSave()
             self.refreshFloatingSubtitle()
 
+            // Live Smart Auto-Organize: once a new lecture has ~6 sentences, automatically suggest a clear Chinese title & folder!
+            let curSess = self.sessions[self.activeSessionIndex]
+            if curSess.segments.count == 6,
+               curSess.title.hasPrefix("意大利语课堂"),
+               !self.autoOrganizedSessionIds.contains(curSess.id),
+               !self.settings.activeAiKey.isEmpty {
+                self.autoOrganizedSessionIds.insert(curSess.id)
+                let sid = curSess.id
+                Task { await self.autoOrganizeSessionAI(sid, force: false) }
+            }
+
             let key = self.settings.activeAiKey
             if alreadyAiTranslatedExactShort {
                 // Save redundant API call: live AI already translated this exact short sentence!
@@ -655,6 +667,17 @@ final class LectureViewModel: ObservableObject {
         UIApplication.shared.isIdleTimerDisabled = false
         sessions[activeSessionIndex].durationSec = elapsedSec
         saveAll()
+
+        // If stopped early (3+ segments) and still has default timestamp title, smart-name & classify automatically
+        let stoppedSess = sessions[activeSessionIndex]
+        if stoppedSess.segments.count >= 3,
+           stoppedSess.title.hasPrefix("意大利语课堂"),
+           !autoOrganizedSessionIds.contains(stoppedSess.id),
+           !settings.activeAiKey.isEmpty {
+            autoOrganizedSessionIds.insert(stoppedSess.id)
+            let sid = stoppedSess.id
+            Task { await self.autoOrganizeSessionAI(sid, force: false) }
+        }
     }
 
     func refreshFloatingSubtitle() {
@@ -756,10 +779,58 @@ final class LectureViewModel: ObservableObject {
     }
 
     func updateTitle(_ newTitle: String) {
-        let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        sessions[activeSessionIndex].title = trimmed
+        renameSession(activeSessionId, title: newTitle)
+    }
+
+    func renameSession(_ sessionId: UUID, title: String) {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let idx = sessions.firstIndex(where: { $0.id == sessionId }) else { return }
+        sessions[idx].title = trimmed
         saveAll()
+    }
+
+    func updateFolderColor(_ id: String, colorIndex: Int) {
+        guard let idx = folders.firstIndex(where: { $0.id == id }) else { return }
+        folders[idx].colorIndex = colorIndex
+        saveAll()
+    }
+
+    /// AI smartly generates a concise Chinese lecture title and auto-classifies into the best matching folder.
+    func autoOrganizeSessionAI(_ sessionId: UUID, force: Bool = true) async {
+        let key = settings.activeAiKey
+        guard !key.isEmpty,
+              let idx = sessions.firstIndex(where: { $0.id == sessionId }),
+              !sessions[idx].segments.isEmpty else { return }
+
+        let segs = sessions[idx].segments
+        let folderNames = folders.map(\.name)
+        do {
+            let result = try await GeminiService.suggestTitleAndFolder(
+                apiKey: key,
+                model: settings.activeAiModel,
+                segments: segs,
+                folderNames: folderNames,
+                provider: settings.aiProvider,
+                baseUrl: settings.deepseekBaseUrl
+            )
+            guard let curIdx = sessions.firstIndex(where: { $0.id == sessionId }) else { return }
+            if let suggestedTitle = result.title,
+               force || sessions[curIdx].title.hasPrefix("意大利语课堂") {
+                sessions[curIdx].title = suggestedTitle
+            }
+            if let suggestedFolder = result.folderName,
+               force || sessions[curIdx].folderId == nil {
+                if let matched = folders.first(where: { $0.name.caseInsensitiveCompare(suggestedFolder) == .orderedSame }) {
+                    sessions[curIdx].folderId = matched.id
+                }
+            }
+            saveAll()
+        } catch {
+            if force {
+                errorBanner = "AI 智能归类失败：\(error.localizedDescription)"
+            }
+        }
     }
 
     func toggleBookmark(_ segmentId: UUID) {

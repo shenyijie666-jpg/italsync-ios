@@ -43,8 +43,8 @@ struct ContentView: View {
                             selectedTab = 0
                             showHome = false
                         },
-                        onStartNew: { dir in
-                            vm.createAndSelectSession(direction: dir)
+                        onStartNew: { dir, folderId in
+                            vm.createAndSelectSession(direction: dir, folderId: folderId)
                             selectedTab = 0
                             showHome = false
                             vm.startRecording()
@@ -171,7 +171,7 @@ struct ContentView: View {
                 }
 
                 Menu {
-                    Section("归类到文件夹") {
+                    Section("当前录音归类到文件夹") {
                         Button {
                             vm.moveSession(vm.activeSessionId, toFolder: nil)
                         } label: {
@@ -193,7 +193,15 @@ struct ContentView: View {
                         newFolderDraft = ""
                         showNewFolderAlert = true
                     } label: {
-                        Label("新建文件夹…", systemImage: "folder.badge.plus")
+                        Label("新建文件夹并移入…", systemImage: "folder.badge.plus")
+                    }
+                    if !vm.activeSession.segments.isEmpty {
+                        Button {
+                            let sid = vm.activeSessionId
+                            Task { await vm.autoOrganizeSessionAI(sid, force: true) }
+                        } label: {
+                            Label("AI 智能起名与归类", systemImage: "sparkles")
+                        }
                     }
                     Button {
                         titleDraft = vm.activeSession.title
@@ -203,10 +211,11 @@ struct ContentView: View {
                     }
                 } label: {
                     HStack(spacing: 6) {
-                        Image(systemName: "folder")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(Color(white: 0.35))
-                        Text(vm.folder(for: vm.activeSession)?.name ?? "未分类")
+                        let curFolder = vm.folder(for: vm.activeSession)
+                        Image(systemName: curFolder == nil ? "folder" : "folder.fill")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(curFolder == nil ? Color(white: 0.40) : folderAccentColor(curFolder!.colorIndex))
+                        Text(curFolder?.name ?? "未分类")
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(Color(white: 0.12))
                             .lineLimit(1)
@@ -214,6 +223,10 @@ struct ContentView: View {
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(Color(white: 0.55))
                     }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.white.opacity(0.85))
+                    .clipShape(Capsule())
                 }
 
                 Spacer()
@@ -292,6 +305,17 @@ struct ContentView: View {
         .padding(.top, 8)
         .padding(.bottom, 10)
         .background(pageBg)
+    }
+
+    private func folderAccentColor(_ index: Int) -> Color {
+        let palette: [Color] = [
+            Color(red: 0.52, green: 0.38, blue: 0.90),
+            Color(red: 0.22, green: 0.48, blue: 0.96),
+            Color(red: 0.14, green: 0.68, blue: 0.54),
+            Color(red: 0.90, green: 0.52, blue: 0.22),
+            Color(red: 0.48, green: 0.52, blue: 0.58)
+        ]
+        return palette[abs(index) % palette.count]
     }
 
     private func tabPill(title: String, tag: Int) -> some View {

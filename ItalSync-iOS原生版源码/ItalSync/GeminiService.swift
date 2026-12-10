@@ -466,6 +466,66 @@ enum GeminiService {
         return map
     }
 
+    /// Smart AI naming & folder auto-classification (runs live after a few sentences or on demand).
+    static func suggestTitleAndFolder(
+        apiKey: String,
+        model: String,
+        segments: [TranscriptSegment],
+        folderNames: [String],
+        provider: AIProvider = .gemini,
+        baseUrl: String = "https://api.deepseek.com/v1"
+    ) async throws -> (title: String?, folderName: String?) {
+        guard !segments.isEmpty else { return (nil, nil) }
+        let sample = segments.prefix(18).map { "\($0.original) => \($0.translation)" }.joined(separator: "\n")
+        let foldersDesc = folderNames.isEmpty ? "（暂无自定义文件夹）" : folderNames.joined(separator: "、")
+        let prompt = """
+        根据以下课堂双语实录片段，完成两件事：
+        1. 起一个简短精准的中文课程标题（6~14个字，例如“雕塑技法与大理石选材”、“住宅设计评图”）。
+        2. 从已有文件夹列表【\(foldersDesc)】中，判断这节课最适合归类到哪一个文件夹；如果都不明显匹配则返回空字符串 ""。
+
+        严格输出 JSON：{"title": "标题", "folderName": "匹配的文件夹名或空字符串"}
+
+        【实录片段】
+        \(sample)
+        """
+
+        let raw: String
+        if provider == .deepseek {
+            raw = try await requestDeepSeekText(
+                apiKey: apiKey,
+                model: model,
+                baseUrl: baseUrl,
+                messages: [
+                    ["role": "system", "content": "你只输出合法的 JSON 对象，禁止思考或解释。"],
+                    ["role": "user", "content": prompt]
+                ],
+                temperature: 0.2,
+                maxTokens: 160,
+                jsonMode: true
+            )
+        } else {
+            let body: [String: Any] = [
+                "contents": [["role": "user", "parts": [["text": prompt]]]],
+                "generationConfig": [
+                    "temperature": 0.2,
+                    "responseMimeType": "application/json"
+                ]
+            ]
+            raw = try await requestGeminiText(apiKey: apiKey, model: model, body: body)
+        }
+
+        let cleaned = stripMarkdownCodeFences(raw)
+        guard let data = cleaned.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return (nil, nil)
+        }
+        let rawTitle = (json["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawFolder = (json["folderName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validTitle = (rawTitle?.isEmpty == false) ? rawTitle : nil
+        let validFolder = (rawFolder?.isEmpty == false) ? rawFolder : nil
+        return (validTitle, validFolder)
+    }
+
     private static func stripMarkdownCodeFences(_ raw: String) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if s.hasPrefix("```") {

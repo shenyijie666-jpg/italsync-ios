@@ -312,55 +312,43 @@ struct HomeDashboardView: View {
 
             Spacer()
 
-            // Center Luminous Pastel Blue Orb
+            // Center ItalSync Signature Gradient Orb
             Button {
                 onStartNew(selectedDirection)
             } label: {
                 ZStack {
                     Circle()
                         .fill(
-                            RadialGradient(
+                            LinearGradient(
                                 colors: [
-                                    Color(red: 0.25, green: 0.56, blue: 1.0),
-                                    Color(red: 0.56, green: 0.80, blue: 1.0),
-                                    Color(red: 0.84, green: 0.92, blue: 1.0)
+                                    Color(red: 0.14, green: 0.62, blue: 0.78),
+                                    Color(red: 0.22, green: 0.44, blue: 0.95),
+                                    Color(red: 0.44, green: 0.36, blue: 0.92)
                                 ],
-                                center: UnitPoint(x: 0.72, y: 0.22),
-                                startRadius: 12,
-                                endRadius: 125
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
                             )
                         )
-                        .frame(width: 184, height: 184)
-                        .overlay(
-                            Circle()
-                                .fill(
-                                    RadialGradient(
-                                        colors: [Color.white.opacity(0.68), Color.clear],
-                                        center: UnitPoint(x: 0.50, y: 0.46),
-                                        startRadius: 6,
-                                        endRadius: 72
-                                    )
-                                )
-                        )
-                        .shadow(color: Color(red: 0.35, green: 0.64, blue: 1.0).opacity(0.24), radius: 24, y: 10)
+                        .frame(width: 178, height: 178)
+                        .shadow(color: Color(red: 0.22, green: 0.46, blue: 0.94).opacity(0.26), radius: 22, y: 10)
 
-                    Image(systemName: "book")
-                        .font(.system(size: 56, weight: .light))
+                    Image(systemName: "waveform.and.mic")
+                        .font(.system(size: 52, weight: .light))
                         .foregroundStyle(.white)
                 }
             }
             .buttonStyle(.plain)
 
             VStack(spacing: 10) {
-                Text("上课听讲")
+                Text("ItalSync 课堂同传")
                     .font(.system(size: 20, weight: .bold))
                     .foregroundStyle(Color(white: 0.10))
 
                 Circle()
-                    .fill(Color(red: 0.26, green: 0.56, blue: 0.96))
+                    .fill(Color(red: 0.22, green: 0.46, blue: 0.95))
                     .frame(width: 5, height: 5)
 
-                Text("极速翻译并实时整理要点，随时问 AI 回答")
+                Text("实时双语听写，自动整理课堂笔记与 AI 答疑")
                     .font(.system(size: 13))
                     .foregroundStyle(Color(white: 0.52))
             }

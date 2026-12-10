@@ -3,7 +3,7 @@ import Foundation
 import Speech
 
 /// Native Apple On-Device Speech Recognition Engine (0.1s latency, $0 cost, 2-hour nonstop lecture safe)
-/// Upgraded with smart punctuation-aware segmentation (LecSync style)
+/// Upgraded with smart punctuation-aware segmentation for Italian lectures
 final class NativeSpeechEngine {
     private let audioEngine = AVAudioEngine()
     private var speechRecognizer: SFSpeechRecognizer?

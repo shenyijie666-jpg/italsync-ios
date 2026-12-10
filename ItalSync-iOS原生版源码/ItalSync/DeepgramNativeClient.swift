@@ -3,7 +3,7 @@ import Foundation
 /// Ultra-low-latency native iOS WebSocket client for Deepgram Nova-3:
 /// - Batches 16kHz PCM16 into ~50ms frames (1600 bytes) for instant letter-by-letter live captions
 /// - Disables slow server-side streaming diarize (saves ~400ms latency; AI speaker split handles diarization cleanly)
-/// - LecSync-grade sentence-boundary & Italian conjunction splitter (never glues 2 sentences or chops mid-phrase)
+/// - Smart sentence-boundary & Italian conjunction splitter (never glues 2 sentences or chops mid-phrase)
 final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
     private let queue = DispatchQueue(label: "italsync.deepgram.serial")
     private var task: URLSessionWebSocketTask?
@@ -233,7 +233,7 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
-    /// LecSync-style sentence-boundary & Italian clause splitter:
+    /// Smart sentence-boundary & Italian clause splitter:
     /// 1. Splits right at any sentence-ending punctuation (. ? ! 。 ？ ！), keeping trailing tail live!
     /// 2. On speechFinal (natural pause), commits if we have a meaningful clause (>=18 chars or ends with punctuation).
     /// 3. On long run-on speech (>=145 chars without period), cuts cleanly at last comma or Italian conjunction.

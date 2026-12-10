@@ -194,10 +194,6 @@ final class FloatingSubtitlePiPManager: NSObject, ObservableObject {
         let displayIt = italian.trimmingCharacters(in: .whitespacesAndNewlines)
         let displayZh = chinese.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let para = NSMutableParagraphStyle()
-        para.lineBreakMode = .byTruncatingHead
-        para.lineSpacing = 4
-
         if displayIt.isEmpty && displayZh.isEmpty {
             let placeholder = "正在聆听意大利语课堂…"
             let phAttrs: [NSAttributedString.Key: Any] = [
@@ -209,31 +205,39 @@ final class FloatingSubtitlePiPManager: NSObject, ObservableObject {
                 withAttributes: phAttrs
             )
         } else {
-            // Italian original on top (soft cool light gray, up to 2 lines)
-            let itSnippet = displayIt.count > 120 ? "…" + String(displayIt.suffix(118)) : displayIt
+            // 1. Italian original on top: multi-line word wrap + auto-scroll to newest words
+            let itPara = NSMutableParagraphStyle()
+            itPara.lineBreakMode = .byWordWrapping
+            itPara.lineSpacing = 3
+            let itFontSize: CGFloat = displayIt.count > 95 ? 20 : 22
             let itAttrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: 23, weight: .regular),
+                .font: UIFont.systemFont(ofSize: itFontSize, weight: .regular),
                 .foregroundColor: UIColor(red: 0.72, green: 0.76, blue: 0.84, alpha: 1.0),
-                .paragraphStyle: para
+                .paragraphStyle: itPara
             ]
-            (itSnippet as NSString).draw(
-                in: CGRect(x: 24, y: 58, width: w - 48, height: 64),
-                withAttributes: itAttrs
+            drawAutoScrollingText(
+                displayIt,
+                in: CGRect(x: 24, y: 54, width: w - 48, height: 64),
+                attributes: itAttrs,
+                ctx: ctx
             )
 
-            // Chinese translation below (crisp pure white bold, prominent & super legible!)
-            let zhText = displayZh.isEmpty ? "…" : (displayZh.count > 75 ? "…" + String(displayZh.suffix(73)) : displayZh)
+            // 2. Chinese translation below: dynamic font + multi-line wrap + auto-scroll upward so newest words NEVER disappear
+            let zhText = displayZh.isEmpty ? "…" : displayZh
             let zhPara = NSMutableParagraphStyle()
-            zhPara.lineBreakMode = .byTruncatingTail
-            zhPara.lineSpacing = 6
+            zhPara.lineBreakMode = .byCharWrapping
+            zhPara.lineSpacing = 5
+            let zhFontSize: CGFloat = zhText.count > 44 ? 26 : 32
             let zhAttrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: 33, weight: .bold),
+                .font: UIFont.systemFont(ofSize: zhFontSize, weight: .bold),
                 .foregroundColor: UIColor.white,
                 .paragraphStyle: zhPara
             ]
-            (zhText as NSString).draw(
-                in: CGRect(x: 24, y: 130, width: w - 48, height: 126),
-                withAttributes: zhAttrs
+            drawAutoScrollingText(
+                zhText,
+                in: CGRect(x: 24, y: 124, width: w - 48, height: 136),
+                attributes: zhAttrs,
+                ctx: ctx
             )
         }
 
@@ -264,6 +268,36 @@ final class FloatingSubtitlePiPManager: NSObject, ObservableObject {
             first[kCMSampleAttachmentKey_DisplayImmediately] = kCFBooleanTrue
         }
         return sb
+    }
+
+    /// Draws wrapped multi-line text clipped to `rect`, automatically scrolling upward when text exceeds `rect.height`
+    /// so the newest spoken/translated words at the end are ALWAYS visible inside the floating PiP window.
+    private func drawAutoScrollingText(
+        _ text: String,
+        in rect: CGRect,
+        attributes: [NSAttributedString.Key: Any],
+        ctx: CGContext
+    ) {
+        let nsText = text as NSString
+        let measured = nsText.boundingRect(
+            with: CGSize(width: rect.width, height: CGFloat.greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: attributes,
+            context: nil
+        )
+        let textHeight = ceil(measured.height)
+        let drawY = textHeight > rect.height ? (rect.maxY - textHeight) : rect.minY
+        let drawRect = CGRect(x: rect.minX, y: drawY, width: rect.width, height: max(textHeight, rect.height))
+
+        ctx.saveGState()
+        ctx.clip(to: rect)
+        nsText.draw(
+            with: drawRect,
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: attributes,
+            context: nil
+        )
+        ctx.restoreGState()
     }
 }
 

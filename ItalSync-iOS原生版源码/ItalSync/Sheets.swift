@@ -70,7 +70,7 @@ struct SettingsSheetView: View {
 
     @ViewBuilder
     private var offlinePacksSection: some View {
-        Section("本地离线包管理（对标 LecSync 本地模式）") {
+        Section("本地离线语音与翻译包") {
             Picker("离线语音模型", selection: $vm.settings.whisperModelVariant) {
                 ForEach(whisperVariants, id: \.0) { id, title in
                     Text(title).tag(id)

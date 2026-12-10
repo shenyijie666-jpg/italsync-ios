@@ -2,7 +2,7 @@ import AVFoundation
 import Foundation
 import Network
 
-/// Unified LecSync-style Smart Hybrid Speech Coordinator:
+/// Unified Smart Hybrid Speech Coordinator for ItalSync:
 /// - Single AVAudioEngine microphone stream (16kHz mono Float32 + Int16 PCM)
 /// - Monitors network live via NWPathMonitor + Deepgram WebSocket health
 /// - Automatically & seamlessly fails over between:

@@ -278,7 +278,7 @@ enum GeminiService {
 
         let gloss = glossary.prefix(30).map { "\($0.italian)=\($0.chinese)" }.joined(separator: "; ")
         let prompt = """
-        你是服务于意大利中国留学生的智能学习助手（对标 LecSync 课后笔记）。
+        你是服务于意大利中国留学生的智能学习助手。
         请根据课程《\(title)》的双语实录，生成高质量中文结构化笔记。
         \(gloss.isEmpty ? "" : "参考词表：\(gloss)")
 
@@ -356,7 +356,7 @@ enum GeminiService {
     ) async throws -> String {
         let transcript = segments.suffix(60).map { "原文: \($0.original) | 译文: \($0.translation)" }.joined(separator: "\n")
         let sys = """
-        你是 ItalSync 的 AI 意大利语课堂助教（对标 LecSync AI 问答）。
+        你是 ItalSync 的 AI 意大利语课堂助教。
         当前课程：《\(title)》
         请结合以下双语实录，用清晰的简体中文回答学生提问，必要时附上意大利语原词。
 

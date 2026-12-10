@@ -112,7 +112,7 @@ struct ContentView: View {
                         .frame(width: 92, height: 92)
                         .shadow(color: Color.blue.opacity(0.22), radius: 20, y: 8)
 
-                    Image(systemName: "book")
+                    Image(systemName: "waveform.and.mic")
                         .font(.system(size: 36, weight: .medium))
                         .foregroundStyle(.white)
                 }

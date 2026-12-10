@@ -517,7 +517,7 @@ struct LiveTranscriptView: View {
                 Button {
                     onQuickAskAI("刚才老师最后讲的这几句我没听懂，请结合意大利语原词，用通俗易懂的中文帮我解释一下。")
                 } label: {
-                    Text("没听懂")
+                    Text("解释这句")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(Color(white: 0.16))
                         .padding(.horizontal, 13)
@@ -529,7 +529,7 @@ struct LiveTranscriptView: View {
                 Button {
                     onQuickAskAI("请帮我看看老师刚才有没有提到作业、要求、考试重点或接下来要做的事？简洁列出。")
                 } label: {
-                    Text("要干嘛")
+                    Text("重点/作业")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(Color(white: 0.16))
                         .padding(.horizontal, 13)
@@ -566,7 +566,7 @@ struct LiveTranscriptView: View {
     }
 }
 
-/// Live 3-bar green audio equalizer (matching LecSync live recording card)
+/// Live 3-bar green audio equalizer for active recording status
 private struct LiveEqualizerBars: View {
     let level: Float
 

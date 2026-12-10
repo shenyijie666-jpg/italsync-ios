@@ -11,6 +11,7 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
     private var keepAliveSource: DispatchSourceTimer?
     private var isConnected = false
     private var isSending = false
+    private var lastSendStartedAt = Date.distantPast
     private var pendingAudio = Data()
     private var accumulatedFinal = ""
     private var lastConnectApiKey = ""
@@ -140,11 +141,13 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
 
     private func drainSendQueueLocked() {
         guard isConnected, !isSending, let wsTask = task else { return }
-        guard pendingAudio.count >= 640 else { return }
+        // 100ms (3200 bytes) frames: resilient on weak classroom Wi-Fi/5G while staying ultra-responsive
+        guard pendingAudio.count >= 3200 else { return }
 
         let chunk = pendingAudio
         pendingAudio.removeAll(keepingCapacity: true)
         isSending = true
+        lastSendStartedAt = Date()
 
         wsTask.send(.data(chunk)) { [weak self] error in
             guard let self else { return }
@@ -165,7 +168,14 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + 8, repeating: 8)
         timer.setEventHandler { [weak self] in
-            guard let self, self.isConnected, !self.isSending, let wsTask = self.task else { return }
+            guard let self, self.isConnected, let wsTask = self.task else { return }
+            // Detect stuck/half-open classroom socket where wsTask.send never completes
+            if self.isSending {
+                if Date().timeIntervalSince(self.lastSendStartedAt) > 10.0 {
+                    self.teardownLocked(notify: true, reason: "网络发送超时，正在重连")
+                }
+                return
+            }
             wsTask.send(.string("{\"type\":\"KeepAlive\"}")) { _ in }
         }
         timer.resume()

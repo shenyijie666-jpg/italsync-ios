@@ -81,13 +81,17 @@ enum GeminiService {
             sysPrompt = buildLivePrompt(direction: direction, glossary: glossary, recentContext: recentContext)
         }
 
+        let userPayload = (!fastPreview && !recentContext.isEmpty)
+            ? "<context>\(String(recentContext.suffix(90)))</context>\n<translate>\(original)</translate>"
+            : original
+
         if provider == .deepseek {
             return try await streamDeepSeek(
                 apiKey: apiKey,
                 model: model,
                 baseUrl: baseUrl,
                 systemPrompt: sysPrompt,
-                userText: original,
+                userText: userPayload,
                 maxTokens: fastPreview ? 96 : 240,
                 temperature: fastPreview ? 0.0 : 0.15,
                 onToken: onToken
@@ -102,7 +106,7 @@ enum GeminiService {
 
         let body: [String: Any] = [
             "system_instruction": ["parts": [["text": sysPrompt]]],
-            "contents": [["role": "user", "parts": [["text": original]]]],
+            "contents": [["role": "user", "parts": [["text": userPayload]]]],
             "generationConfig": ["temperature": fastPreview ? 0.0 : 0.15, "maxOutputTokens": fastPreview ? 96 : 240]
         ]
 
@@ -249,12 +253,14 @@ enum GeminiService {
         let glossHint = glossary.isEmpty
             ? ""
             : " 术语表：" + glossary.prefix(15).map { "\($0.italian)=\($0.chinese)" }.joined(separator: "; ") + "。"
-        let ctxHint = recentContext.isEmpty ? "" : " 前文参考（勿重复翻译）：\(String(recentContext.suffix(80)))。"
+        let tagHint = recentContext.isEmpty
+            ? ""
+            : " <context>仅供理解前文指代与语境，绝对禁止翻译<context>里的内容，只翻译<translate>标签里的原文。"
 
         if direction == .zhToIt {
-            return "将用户输入的中文直接口译为自然地道的意大利语。只输出译文，不要思考、解释或引号。\(glossHint)\(ctxHint)"
+            return "将用户输入的中文直接口译为自然地道的意大利语。只输出译文，不要思考、解释或引号。\(glossHint)\(tagHint)"
         }
-        return "将用户输入的意大利语直接口译为自然流畅的简体中文（贴合口语语气，半句直接译出对应半句）。只输出纯中文译文，严禁任何思考、分析、英文或引号。\(glossHint)\(ctxHint)"
+        return "将用户输入的意大利语直接口译为自然流畅的简体中文（贴合口语语气，半句直接译出对应半句）。只输出纯中文译文，严禁任何思考、分析、英文或引号。\(glossHint)\(tagHint)"
     }
 
     static func generateLectureNotes(

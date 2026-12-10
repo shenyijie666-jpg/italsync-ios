@@ -26,6 +26,14 @@ final class HybridSpeechCoordinator: NSObject {
 
     private var activeBackend: ActiveEngineBadge = .idle
     private var reconnectTimer: Timer?
+    private var watchdogTimer: Timer?
+    private var lastTranscriptAt: Date = Date()
+    private var voiceBuffersSinceTranscript: Int = 0
+
+    // Real-time Classroom DSP Preprocessing (High-Pass Filter + Far-Field AGC)
+    private var hpPrevIn: Float = 0
+    private var hpPrevOut: Float = 0
+    private var agcGain: Float = 3.0
 
     // Local WhisperKit rolling VAD buffer (16kHz Float32)
     private let bufferLock = NSLock()
@@ -99,10 +107,14 @@ final class HybridSpeechCoordinator: NSObject {
         }
         deepgram.onInterim = { [weak self] text in
             guard let self, self.activeBackend == .cloudDeepgram else { return }
+            self.lastTranscriptAt = Date()
+            self.voiceBuffersSinceTranscript = 0
             self.onInterim?(text)
         }
         deepgram.onFinal = { [weak self] text in
             guard let self, self.activeBackend == .cloudDeepgram else { return }
+            self.lastTranscriptAt = Date()
+            self.voiceBuffersSinceTranscript = 0
             self.onFinal?(text)
         }
         deepgram.onDisconnected = { [weak self] reason in
@@ -150,6 +162,9 @@ final class HybridSpeechCoordinator: NSObject {
         self.activeKeyterms = keyterms
         self.preferOnDeviceApple = preferOnDeviceApple
         self.isRunning = true
+        self.lastTranscriptAt = Date()
+        self.voiceBuffersSinceTranscript = 0
+        self.startClassroomWatchdog()
 
         let wantsCloud = (mode == .cloudDeepgram || mode == .autoHybrid) && !self.deepgramKey.isEmpty && isNetworkOnline
 
@@ -227,13 +242,43 @@ final class HybridSpeechCoordinator: NSObject {
         }
     }
 
+    private func startClassroomWatchdog() {
+        watchdogTimer?.invalidate()
+        watchdogTimer = Timer.scheduledTimer(withTimeInterval: 8.0, repeats: true) { [weak self] _ in
+            guard let self, self.isRunning else { return }
+            // 1. Auto-recover if iOS silently stopped AVAudioEngine (e.g. notification or route change)
+            if (self.activeBackend == .cloudDeepgram || self.activeBackend == .localWhisper) && !self.audioEngine.isRunning {
+                self.startSharedAudioEngine()
+            }
+            // 2. Zombie WebSocket detection: voice heard in classroom, but 0 Deepgram transcripts for > 25s
+            if self.activeBackend == .cloudDeepgram &&
+                self.isNetworkOnline &&
+                !self.deepgramKey.isEmpty &&
+                self.voiceBuffersSinceTranscript >= 80 &&
+                Date().timeIntervalSince(self.lastTranscriptAt) > 25.0 {
+                self.lastTranscriptAt = Date()
+                self.voiceBuffersSinceTranscript = 0
+                self.deepgram.connect(
+                    apiKey: self.deepgramKey,
+                    direction: self.currentDirection,
+                    keyterms: self.activeKeyterms
+                )
+            }
+        }
+    }
+
     private func startSharedAudioEngine() {
         stopSharedAudioEngine()
+        hpPrevIn = 0
+        hpPrevOut = 0
+        agcGain = 3.0
         do {
             let session = AVAudioSession.sharedInstance()
+            // `.videoChat` enables Apple's hardware far-field classroom mic boost + noise suppression + echo cancellation,
+            // while remaining 100% compatible with PiP floating subtitle window!
             try session.setCategory(
                 .playAndRecord,
-                mode: .default,
+                mode: .videoChat,
                 options: [.mixWithOthers, .defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
             )
             try session.setActive(true, options: .notifyOthersOnDeactivation)
@@ -254,30 +299,61 @@ final class HybridSpeechCoordinator: NSObject {
 
             let inCount = Int(buffer.frameLength)
             let outCount = max(1, Int(Double(inCount) / step))
-            var sumSq: Float = 0
-            var pcm16 = [Int16](repeating: 0, count: outCount)
-            var floats = [Float](repeating: 0, count: outCount)
+            var hpFloats = [Float](repeating: 0, count: outCount)
+            var rawSumSq: Float = 0
 
-            // Stateless linear resampler to 16kHz mono (never stalls on iOS variable buffer sizes!)
+            // Stage 1: Stateless linear resampler to 16kHz + 100Hz High-Pass Filter (strips classroom AC/rumble)
+            var prevIn = self.hpPrevIn
+            var prevOut = self.hpPrevOut
             for i in 0..<outCount {
                 let srcPos = Double(i) * step
                 let idx0 = min(Int(srcPos), inCount - 1)
                 let idx1 = min(idx0 + 1, inCount - 1)
                 let frac = Float(srcPos - Double(idx0))
-                let rawSample = floatPtr[idx0] * (1.0 - frac) + floatPtr[idx1] * frac
-                let s = max(-1.0, min(1.0, rawSample))
-                floats[i] = s
-                sumSq += s * s
-                pcm16[i] = Int16(s * 32767.0)
+                let x = floatPtr[idx0] * (1.0 - frac) + floatPtr[idx1] * frac
+                let y = 0.96 * (prevOut + x - prevIn)
+                prevIn = x
+                prevOut = y
+                hpFloats[i] = y
+                rawSumSq += y * y
             }
-            let rms = sqrt(sumSq / Float(outCount))
-            DispatchQueue.main.async { self.onLevel?(rms) }
+            self.hpPrevIn = prevIn
+            self.hpPrevOut = prevOut
+
+            let rawRms = sqrt(rawSumSq / Float(outCount))
+
+            // Stage 2: Classroom Far-Field Loudness Normalization (AGC up to +25 dB) + Soft Limiter
+            let targetRms: Float = 0.14
+            if rawRms > 0.0015 {
+                let desiredGain = min(18.0, max(1.0, targetRms / rawRms))
+                let alpha: Float = desiredGain < self.agcGain ? 0.28 : 0.08
+                self.agcGain = self.agcGain + alpha * (desiredGain - self.agcGain)
+                self.voiceBuffersSinceTranscript += 1
+            } else {
+                // Gentle decay back toward baseline in pure silence (avoid boosting static hiss)
+                self.agcGain = self.agcGain + 0.02 * (2.0 - self.agcGain)
+            }
+
+            let gain = self.agcGain
+            var pcm16 = [Int16](repeating: 0, count: outCount)
+            var floats = [Float](repeating: 0, count: outCount)
+            var outSumSq: Float = 0
+
+            for i in 0..<outCount {
+                // Soft-knee tanh limiter prevents harsh clipping on sudden loud noises
+                let boosted = tanhf(hpFloats[i] * gain)
+                floats[i] = boosted
+                outSumSq += boosted * boosted
+                pcm16[i] = Int16(max(-1.0, min(1.0, boosted)) * 32767.0)
+            }
+            let outRms = sqrt(outSumSq / Float(outCount))
+            DispatchQueue.main.async { self.onLevel?(outRms) }
 
             if self.activeBackend == .cloudDeepgram {
                 let data = pcm16.withUnsafeBufferPointer { Data(buffer: $0) }
                 self.deepgram.sendPCM16(data)
             } else if self.activeBackend == .localWhisper {
-                self.ingestWhisperSamples(floats, rms: rms)
+                self.ingestWhisperSamples(floats, rms: outRms)
             }
         }
 
@@ -386,6 +462,8 @@ final class HybridSpeechCoordinator: NSObject {
         isRunning = false
         reconnectTimer?.invalidate()
         reconnectTimer = nil
+        watchdogTimer?.invalidate()
+        watchdogTimer = nil
         deepgram.disconnect(notify: false)
         appleFallback.stop()
         stopSharedAudioEngine()

@@ -21,6 +21,8 @@ final class LectureViewModel: ObservableObject {
     @Published var audioLevel: Float = 0
     @Published var activeEngineBadge: ActiveEngineBadge = .idle
     @Published var interimOriginal = ""
+    @Published var interimStableOriginal = ""
+    @Published var interimUnstableTail = ""
     @Published var interimTranslation = ""
     @Published var isGeneratingNotes = false
     @Published var isAskingAI = false
@@ -48,7 +50,7 @@ final class LectureViewModel: ObservableObject {
     private var wakeContinuation: AsyncStream<Void>.Continuation?
     private var isTranslationLoopActive = false
 
-    // Route A: Non-blocking Turbo Deepgram -> Real-time AI Interim & Final Pipeline
+    // Route A: Non-blocking Turbo Deepgram -> LocalAgreement Stability -> Real-time AI Pipeline
     private var activeUtteranceId: UUID? = nil
     private var activeUtteranceStartSec: Int? = nil
     private var interimRevision: Int = 0
@@ -58,6 +60,8 @@ final class LectureViewModel: ObservableObject {
     private var lastInterimAiStartedAt: Date = .distantPast
     private var lastSentInterimText: String = ""
     private var latestInterimTextForGemini: String = ""
+    private var previousInterimWords: [String] = []
+    private var stabilityFlushTimer: Timer? = nil
 
     private let sessionsKey = "italsync_native_sessions_v1"
     private let settingsKey = "italsync_native_settings_v1"
@@ -276,6 +280,7 @@ final class LectureViewModel: ObservableObject {
         }
         let items = activeGlossary?.items ?? []
         let dir = activeSession.direction
+        let prevCtx = activeSession.segments.suffix(2).dropLast().map(\.original).joined(separator: " ")
         let existingDraftLen: Int = {
             if let seg = activeSession.segments.first(where: { $0.id == segmentId }),
                seg.translation != "…" {
@@ -291,7 +296,7 @@ final class LectureViewModel: ObservableObject {
                 original: original,
                 direction: dir,
                 glossary: items,
-                recentContext: "",
+                recentContext: prevCtx,
                 provider: provider,
                 baseUrl: baseUrl
             ) { [weak self] partial in
@@ -314,6 +319,12 @@ final class LectureViewModel: ObservableObject {
         } catch {
             enqueueOfflineFallback(segmentId: segmentId, text: original)
         }
+    }
+
+    private func dispatchInterimTranslation(text: String, utteranceId: UUID, revision: Int) {
+        self.scheduleRealtimeGeminiInterim(text: text, utteranceId: utteranceId, revision: revision)
+        self.pendingInterimText = text
+        self.wakeContinuation?.yield(())
     }
 
     private func scheduleRealtimeGeminiInterim(text: String, utteranceId: UUID, revision: Int) {
@@ -420,25 +431,62 @@ final class LectureViewModel: ObservableObject {
                 self.activeUtteranceId = UUID()
                 self.activeUtteranceStartSec = Int(Date().timeIntervalSince(self.startTime)) + self.baseElapsed
                 self.interimGeminiAppliedRevision = 0
+                self.previousInterimWords = []
             }
             self.interimRevision += 1
             self.interimOriginal = text
+
+            // 2. LocalAgreement Stability Detection (增量解码 + 稳定性检测):
+            //    Words identical across 2 consecutive frames are promoted to `stable`;
+            //    the trailing 1-2 still-forming words wait so half-words never cause wild mistranslations.
+            let currentWords = text.split(whereSeparator: \.isWhitespace).map(String.init)
+            var commonCount = 0
+            let limit = min(self.previousInterimWords.count, currentWords.count)
+            while commonCount < limit &&
+                  self.previousInterimWords[commonCount].caseInsensitiveCompare(currentWords[commonCount]) == .orderedSame {
+                commonCount += 1
+            }
+            self.previousInterimWords = currentWords
+
+            // Keep at least a 1-word lookahead unless we only have 1 word or text ends with punctuation
+            let endsWithPunct = text.last.map { ".?!,;。？！，；".contains($0) } ?? false
+            let stableCount = endsWithPunct ? currentWords.count : commonCount
+            let stableText = currentWords.prefix(stableCount).joined(separator: " ")
+            let tailText = currentWords.dropFirst(stableCount).joined(separator: " ")
+
+            self.interimStableOriginal = stableText
+            self.interimUnstableTail = tailText
             self.refreshFloatingSubtitle()
 
-            // 2. Simultaneously launch DeepSeek/Gemini real-time streaming translation (0ms wait!)
-            //    while Apple's 0.05s local engine paints the instant word-by-word preview in parallel.
-            if let uid = self.activeUtteranceId {
-                self.scheduleRealtimeGeminiInterim(text: text, utteranceId: uid, revision: self.interimRevision)
+            // 3. Immediately translate whenever the stable semantic prefix has meaningful content
+            if !stableText.isEmpty, let uid = self.activeUtteranceId {
+                self.dispatchInterimTranslation(text: stableText, utteranceId: uid, revision: self.interimRevision)
             }
 
-            // 3. Keep local Apple offline translation warm as instant 0.05s fallback
-            self.pendingInterimText = text
-            self.wakeContinuation?.yield(())
+            // 4. Short 0.40s stability flush: if speaker pauses mid-clause, promote the trailing words so nothing stalls
+            self.stabilityFlushTimer?.invalidate()
+            let curUid = self.activeUtteranceId
+            let curRev = self.interimRevision
+            self.stabilityFlushTimer = Timer.scheduledTimer(withTimeInterval: 0.40, repeats: false) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          let uid = curUid,
+                          self.activeUtteranceId == uid,
+                          self.interimRevision == curRev,
+                          !self.interimOriginal.isEmpty else { return }
+                    self.interimStableOriginal = self.interimOriginal
+                    self.interimUnstableTail = ""
+                    self.dispatchInterimTranslation(text: self.interimOriginal, utteranceId: uid, revision: curRev)
+                }
+            }
         }
         hybridSpeech.onFinal = { [weak self] finalText in
             guard let self else { return }
 
-            // Cancel any in-flight interim AI task for this utterance
+            // Cancel any in-flight interim AI task & stability timer for this utterance
+            self.stabilityFlushTimer?.invalidate()
+            self.stabilityFlushTimer = nil
+            self.previousInterimWords = []
             self.interimGeminiTask?.cancel()
             self.interimGeminiTask = nil
             self.isInterimAiInFlight = false
@@ -455,6 +503,8 @@ final class LectureViewModel: ObservableObject {
             self.activeUtteranceId = nil
             self.activeUtteranceStartSec = nil
             self.interimOriginal = ""
+            self.interimStableOriginal = ""
+            self.interimUnstableTail = ""
             self.interimTranslation = ""
             self.pendingInterimText = nil
 
@@ -536,6 +586,9 @@ final class LectureViewModel: ObservableObject {
         guard isRecording else { return }
         timer?.invalidate()
         timer = nil
+        stabilityFlushTimer?.invalidate()
+        stabilityFlushTimer = nil
+        previousInterimWords = []
         interimGeminiTask?.cancel()
         interimGeminiTask = nil
         isInterimAiInFlight = false
@@ -547,6 +600,8 @@ final class LectureViewModel: ObservableObject {
         pipManager.stopSession()
         isRecording = false
         interimOriginal = ""
+        interimStableOriginal = ""
+        interimUnstableTail = ""
         interimTranslation = ""
         UIApplication.shared.isIdleTimerDisabled = false
         sessions[activeSessionIndex].durationSec = elapsedSec

@@ -388,13 +388,29 @@ struct LiveTranscriptView: View {
         .shadow(color: Color.black.opacity(0.035), radius: 8, y: 2)
     }
 
+    private var liveItalianTextView: Text {
+        let stable = vm.interimStableOriginal
+        let tail = vm.interimUnstableTail
+        if stable.isEmpty {
+            return Text(vm.interimOriginal)
+                .foregroundColor(Color(white: 0.56))
+        }
+        if tail.isEmpty {
+            return Text(stable)
+                .foregroundColor(Color(white: 0.14))
+        }
+        return Text(stable)
+            .foregroundColor(Color(white: 0.14))
+            + Text(" " + tail)
+                .foregroundColor(Color(white: 0.62))
+    }
+
     private var liveActiveCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             if !vm.interimOriginal.isEmpty {
                 if displayMode != .zhOnly {
-                    Text(vm.interimOriginal)
+                    liveItalianTextView
                         .font(.system(size: origFontSize + 1, weight: .medium))
-                        .foregroundStyle(Color(white: 0.16))
                         .lineSpacing(4)
                 }
 

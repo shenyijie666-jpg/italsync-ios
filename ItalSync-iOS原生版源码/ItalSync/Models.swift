@@ -282,6 +282,7 @@ struct AppSettings: Codable, Equatable {
     var aiAutoPolish: Bool = true
     var instantLocalPreview: Bool = true
     var saveAudioRecording: Bool = true
+    var strongVoiceIsolation: Bool = false // false=远场教室清晰(.videoRecording), true=近距强降噪(VPIO)
     var preferOnDeviceSpeech: Bool = true
     var fontSizeLevel: Int = 1 // 0=小, 1=中, 2=大
 
@@ -310,6 +311,7 @@ struct AppSettings: Codable, Equatable {
         aiAutoPolish = try c.decodeIfPresent(Bool.self, forKey: .aiAutoPolish) ?? true
         instantLocalPreview = try c.decodeIfPresent(Bool.self, forKey: .instantLocalPreview) ?? true
         saveAudioRecording = try c.decodeIfPresent(Bool.self, forKey: .saveAudioRecording) ?? true
+        strongVoiceIsolation = try c.decodeIfPresent(Bool.self, forKey: .strongVoiceIsolation) ?? false
         preferOnDeviceSpeech = try c.decodeIfPresent(Bool.self, forKey: .preferOnDeviceSpeech) ?? true
         fontSizeLevel = try c.decodeIfPresent(Int.self, forKey: .fontSizeLevel) ?? 1
     }

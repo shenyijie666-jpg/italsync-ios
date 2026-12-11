@@ -23,6 +23,7 @@ final class HybridSpeechCoordinator: NSObject {
     private var deepgramKey = ""
     private var activeKeyterms: [String] = []
     private var preferOnDeviceApple = true
+    private var useStrongVoiceIsolation = false
 
     private var activeBackend: ActiveEngineBadge = .idle
     private var reconnectTimer: Timer?
@@ -35,10 +36,11 @@ final class HybridSpeechCoordinator: NSObject {
     private let audioWriter = LectureAudioWriter()
     private var isRecordingAudioToFile: Bool = false
 
-    // Real-time Classroom DSP Preprocessing (High-Pass Filter + Far-Field AGC)
+    // Studio-Grade Classroom DSP (100Hz High-Pass + Noise-Floor-Aware Linear AGC)
     private var hpPrevIn: Float = 0
     private var hpPrevOut: Float = 0
-    private var agcGain: Float = 2.0
+    private var agcGain: Float = 1.6
+    private var noiseFloorRms: Float = 0.004
     private var lastLevelDispatchAt: CFAbsoluteTime = 0
 
     // Local WhisperKit rolling VAD buffer (16kHz Float32)
@@ -163,6 +165,7 @@ final class HybridSpeechCoordinator: NSObject {
         deepgramKey: String,
         keyterms: [String],
         preferOnDeviceApple: Bool,
+        strongVoiceIsolation: Bool = false,
         recordingFileName: String? = nil
     ) {
         stop()
@@ -171,6 +174,7 @@ final class HybridSpeechCoordinator: NSObject {
         self.deepgramKey = deepgramKey.trimmingCharacters(in: .whitespacesAndNewlines)
         self.activeKeyterms = keyterms
         self.preferOnDeviceApple = preferOnDeviceApple
+        self.useStrongVoiceIsolation = strongVoiceIsolation
         self.isRunning = true
         self.lastTranscriptAt = Date()
         self.lastConnectedAt = Date()
@@ -301,20 +305,49 @@ final class HybridSpeechCoordinator: NSObject {
         }
     }
 
+    private func configureDirectionalFarFieldMic(session: AVAudioSession) {
+        // Select built-in high-sensitivity mic with directional cardioid/subcardioid polar pattern
+        // so distant professor voices are captured clearly while rejecting side/rear room chatter.
+        guard let builtInMic = session.availableInputs?.first(where: { $0.portType == .builtInMic }) else { return }
+        try? session.setPreferredInput(builtInMic)
+        guard let sources = builtInMic.dataSources, !sources.isEmpty else { return }
+
+        // Prefer front/top mic with cardioid or subcardioid polar pattern
+        let preferredSource = sources.first(where: { $0.orientation == .front })
+            ?? sources.first(where: { $0.orientation == .top })
+            ?? sources.first
+
+        if let src = preferredSource {
+            if let patterns = src.supportedPolarPatterns {
+                if patterns.contains(.cardioid) {
+                    try? src.setPreferredPolarPattern(.cardioid)
+                } else if patterns.contains(.subcardioid) {
+                    try? src.setPreferredPolarPattern(.subcardioid)
+                }
+            }
+            try? builtInMic.setPreferredDataSource(src)
+        }
+    }
+
     private func startSharedAudioEngine() {
         stopSharedAudioEngine()
         hpPrevIn = 0
         hpPrevOut = 0
-        agcGain = 2.0
+        agcGain = 1.6
+        noiseFloorRms = 0.004
         do {
             let session = AVAudioSession.sharedInstance()
-            // `.voiceChat` + hardware VPIO enables Apple's deep neural/DSP voice isolation,
-            // outdoor noise suppression, echo cancellation, and full PiP floating window compatibility.
+            // Default: `.videoRecording` preserves wideband far-field clarity without near-field VoIP voice gating!
+            // Optional: `.voiceChat` + VPIO for close-range noisy cafés/streets.
+            let audioMode: AVAudioSession.Mode = useStrongVoiceIsolation ? .voiceChat : .videoRecording
             try session.setCategory(
                 .playAndRecord,
-                mode: .voiceChat,
+                mode: audioMode,
                 options: [.mixWithOthers, .defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
             )
+            if !useStrongVoiceIsolation {
+                configureDirectionalFarFieldMic(session: session)
+            }
             try session.setActive(true, options: .notifyOthersOnDeactivation)
         } catch {
             onError?("音频会话启动失败：\(error.localizedDescription)")
@@ -322,8 +355,14 @@ final class HybridSpeechCoordinator: NSObject {
         }
 
         let inputNode = audioEngine.inputNode
-        if !inputNode.isVoiceProcessingEnabled {
-            try? inputNode.setVoiceProcessingEnabled(true)
+        if useStrongVoiceIsolation {
+            if !inputNode.isVoiceProcessingEnabled {
+                try? inputNode.setVoiceProcessingEnabled(true)
+            }
+        } else {
+            if inputNode.isVoiceProcessingEnabled {
+                try? inputNode.setVoiceProcessingEnabled(false)
+            }
         }
         let hwFormat = inputNode.outputFormat(forBus: 0)
         let inputRate = hwFormat.sampleRate > 0 ? hwFormat.sampleRate : 48000.0
@@ -340,16 +379,25 @@ final class HybridSpeechCoordinator: NSObject {
             var hpFloats = [Float](repeating: 0, count: outCount)
             var rawSumSq: Float = 0
 
-            // Stage 1: Stateless linear resampler to 16kHz + 120Hz High-Pass Filter (strips wind, AC, street rumble)
+            // Stage 1: Anti-Aliased 5-Tap FIR Low-Pass Downsampler (48kHz -> 16kHz) + 100Hz High-Pass Filter
+            // Eliminates 8-24kHz aliasing distortion that previously garbled Italian consonants in noisy rooms!
             var prevIn = self.hpPrevIn
             var prevOut = self.hpPrevOut
+            let lastValid = inCount - 1
             for i in 0..<outCount {
-                let srcPos = Double(i) * step
-                let idx0 = min(Int(srcPos), inCount - 1)
-                let idx1 = min(idx0 + 1, inCount - 1)
-                let frac = Float(srcPos - Double(idx0))
-                let x = floatPtr[idx0] * (1.0 - frac) + floatPtr[idx1] * frac
-                let y = 0.953 * (prevOut + x - prevIn)
+                let center = Int(Double(i) * step)
+                let i_m2 = max(0, min(lastValid, center - 2))
+                let i_m1 = max(0, min(lastValid, center - 1))
+                let i_0  = max(0, min(lastValid, center))
+                let i_p1 = max(0, min(lastValid, center + 1))
+                let i_p2 = max(0, min(lastValid, center + 2))
+                let x = 0.10 * floatPtr[i_m2]
+                    + 0.20 * floatPtr[i_m1]
+                    + 0.40 * floatPtr[i_0]
+                    + 0.20 * floatPtr[i_p1]
+                    + 0.10 * floatPtr[i_p2]
+
+                let y = 0.96 * (prevOut + x - prevIn)
                 prevIn = x
                 prevOut = y
                 hpFloats[i] = y
@@ -360,19 +408,27 @@ final class HybridSpeechCoordinator: NSObject {
 
             let rawRms = sqrt(rawSumSq / Float(outCount))
 
-            // Stage 2: Noise-Aware Smart AGC (boosts quiet far-field classroom voices up to 8x,
-            // without amplifying loud outdoor street noise!)
-            let targetRms: Float = 0.12
-            if rawRms > 0.0012 {
-                let desiredGain: Float = rawRms < 0.05
-                    ? min(8.0, max(1.0, targetRms / rawRms))
-                    : min(2.0, max(1.0, targetRms / rawRms))
-                let alpha: Float = desiredGain < self.agcGain ? 0.30 : 0.07
+            // Stage 2: Noise-Floor-Aware Clean Linear AGC (ZERO nonlinear tanh distortion!)
+            // Tracks ambient room noise floor so steady street/classroom chatter is NEVER pumped up,
+            // while distant voices above the noise floor receive clean, crisp linear gain up to 5.5x.
+            if rawRms < self.noiseFloorRms {
+                self.noiseFloorRms = self.noiseFloorRms * 0.92 + rawRms * 0.08
+            } else {
+                self.noiseFloorRms = self.noiseFloorRms * 0.996 + rawRms * 0.004
+            }
+            self.noiseFloorRms = max(0.0008, min(0.035, self.noiseFloorRms))
+
+            let isSpeechAboveNoise = rawRms > max(0.0018, self.noiseFloorRms * 1.45)
+            let targetRms: Float = 0.10
+            if isSpeechAboveNoise {
+                let desiredGain = min(5.5, max(1.0, targetRms / rawRms))
+                let alpha: Float = desiredGain < self.agcGain ? 0.35 : 0.06
                 self.agcGain = self.agcGain + alpha * (desiredGain - self.agcGain)
                 self.voiceBuffersSinceTranscript += 1
                 self.silentBuffersInRow = 0
             } else {
-                self.agcGain = self.agcGain + 0.03 * (1.5 - self.agcGain)
+                // Gently relax gain during noise/silence so background noise stays quiet
+                self.agcGain = self.agcGain + 0.03 * (1.2 - self.agcGain)
                 self.silentBuffersInRow += 1
             }
 
@@ -382,10 +438,19 @@ final class HybridSpeechCoordinator: NSObject {
             var outSumSq: Float = 0
 
             for i in 0..<outCount {
-                let boosted = tanhf(hpFloats[i] * gain)
-                floats[i] = boosted
-                outSumSq += boosted * boosted
-                pcm16[i] = Int16(max(-1.0, min(1.0, boosted)) * 32767.0)
+                let linear = hpFloats[i] * gain
+                // Clean linear region [-0.88, 0.88] with gentle peak protection only above 0.88 (preserves neural ASR fidelity!)
+                let sample: Float
+                if linear > 0.88 {
+                    sample = 0.88 + 0.12 * tanhf((linear - 0.88) / 0.12)
+                } else if linear < -0.88 {
+                    sample = -0.88 - 0.12 * tanhf((-linear - 0.88) / 0.12)
+                } else {
+                    sample = linear
+                }
+                floats[i] = sample
+                outSumSq += sample * sample
+                pcm16[i] = Int16(max(-1.0, min(1.0, sample)) * 32767.0)
             }
             let outRms = sqrt(outSumSq / Float(outCount))
             // Throttle UI audio meter updates to ~12fps so SwiftUI never lags during 2-hour lectures!

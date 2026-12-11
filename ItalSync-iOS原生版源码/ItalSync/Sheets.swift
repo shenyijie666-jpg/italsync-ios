@@ -128,6 +128,8 @@ struct SettingsSheetView: View {
                 }
             }
 
+            Toggle("强力近距降噪（嘈杂咖啡馆/街头开启，大教室建议关闭）", isOn: $vm.settings.strongVoiceIsolation)
+
             Toggle("自动保存课堂录音（可回放/导出）", isOn: $vm.settings.saveAudioRecording)
 
             Toggle("0.05 秒逐词瞬出（本地预览 + AI 精翻）", isOn: $vm.settings.instantLocalPreview)

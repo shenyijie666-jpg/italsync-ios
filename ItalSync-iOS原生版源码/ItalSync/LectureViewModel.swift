@@ -693,6 +693,7 @@ final class LectureViewModel: ObservableObject {
                 deepgramKey: self.settings.deepgramApiKey,
                 keyterms: terms,
                 preferOnDeviceApple: self.settings.preferOnDeviceSpeech,
+                strongVoiceIsolation: self.settings.strongVoiceIsolation,
                 recordingFileName: recFileName
             )
             self.pipManager.startSession()

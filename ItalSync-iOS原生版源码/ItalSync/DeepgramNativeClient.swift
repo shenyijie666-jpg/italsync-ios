@@ -16,6 +16,7 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
     private var accumulatedFinal = ""
     private var lastConnectApiKey = ""
     private var lastConnectDirection: DirectionMode = .itToZh
+    private var lastConnectKeyterms: [String] = []
     private var triedNova2Fallback = false
 
     var onConnected: (() -> Void)?
@@ -65,27 +66,27 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
             guard let self else { return }
             self.lastConnectApiKey = apiKey
             self.lastConnectDirection = direction
-            // Nova-3 officially supports Italian (`it`) with superior noisy/outdoor accuracy!
-            // If handshake ever fails, `didCompleteWithError` auto-falls back to `nova-2` in 0s.
+            self.lastConnectKeyterms = keyterms
+            // Nova-3 officially supports Italian (`it`) + Keyterm Prompting with superior noisy/outdoor accuracy!
+            // If handshake ever fails, `didCompleteWithError` auto-falls back cleanly to `nova-2` (without keyterms).
             if direction == .itToZh {
                 self.triedNova2Fallback = false
-                self.openSocketLocked(apiKey: apiKey, direction: direction, model: "nova-3")
+                self.openSocketLocked(apiKey: apiKey, direction: direction, model: "nova-3", keyterms: keyterms)
             } else {
                 self.triedNova2Fallback = true
-                self.openSocketLocked(apiKey: apiKey, direction: direction, model: "nova-2")
+                self.openSocketLocked(apiKey: apiKey, direction: direction, model: "nova-2", keyterms: [])
             }
         }
     }
 
-    private func openSocketLocked(apiKey: String, direction: DirectionMode, model: String) {
+    private func openSocketLocked(apiKey: String, direction: DirectionMode, model: String, keyterms: [String]) {
         self.teardownLocked(notify: false, reason: nil)
 
         // Strictly lock Italian (`it`) on Nova-3 so Italian speech is NEVER mis-transcribed as English!
-        // Nova-3 (`it`) still natively recognizes common English loanwords used in Italian lectures.
         let lang = direction == .zhToIt ? "zh" : "it"
 
         var comps = URLComponents(string: "wss://api.deepgram.com/v1/listen")!
-        comps.queryItems = [
+        var items: [URLQueryItem] = [
             URLQueryItem(name: "model", value: model),
             URLQueryItem(name: "language", value: lang),
             URLQueryItem(name: "encoding", value: "linear16"),
@@ -96,6 +97,16 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
             URLQueryItem(name: "endpointing", value: "700"),
             URLQueryItem(name: "utterance_end_ms", value: "1400")
         ]
+        // Pass clean art/academic Italian keyterms ONLY on Nova-3 (officially supported for `language=it`!)
+        if model == "nova-3" && direction == .itToZh {
+            for term in keyterms.prefix(20) {
+                let clean = term.trimmingCharacters(in: .whitespacesAndNewlines)
+                if clean.count >= 3 && clean.count <= 32 {
+                    items.append(URLQueryItem(name: "keyterm", value: clean))
+                }
+            }
+        }
+        comps.queryItems = items
 
         guard let url = comps.url else {
             DispatchQueue.main.async { self.onDisconnected?("无效的 Deepgram 地址") }
@@ -151,7 +162,8 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
                 self.openSocketLocked(
                     apiKey: self.lastConnectApiKey,
                     direction: self.lastConnectDirection,
-                    model: "nova-2"
+                    model: "nova-2",
+                    keyterms: []
                 )
                 return
             }

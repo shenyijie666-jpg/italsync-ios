@@ -19,10 +19,12 @@ final class NativeSpeechEngine {
     private var latestWords: [String] = []
     private var pauseTimer: Timer?
     private var sessionResetTimer: Timer?
+    private var lastLevelDispatchAt: CFAbsoluteTime = 0
 
     var onInterim: ((String) -> Void)?
     var onFinal: ((String) -> Void)?
     var onLevel: ((Float) -> Void)?
+    var onAudio16k: (([Float]) -> Void)?
     var onError: ((String) -> Void)?
 
     static func supportsOnDevice(localeId: String) -> Bool {
@@ -50,7 +52,7 @@ final class NativeSpeechEngine {
     }
 
     func start(localeId: String, preferOnDevice: Bool) {
-        stop()
+        stop(deactivateSession: false)
         self.currentLocaleId = localeId
         self.preferOnDevice = preferOnDevice
         self.isRunning = true
@@ -59,10 +61,13 @@ final class NativeSpeechEngine {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(
                 .playAndRecord,
-                mode: .default,
+                mode: .measurement,
                 options: [.mixWithOthers, .defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
             )
             try session.setActive(true, options: .notifyOthersOnDeactivation)
+            if session.isInputGainSettable {
+                try? session.setInputGain(1.0)
+            }
         } catch {
             onError?("无法启动音频会话：\(error.localizedDescription)")
             return
@@ -73,32 +78,59 @@ final class NativeSpeechEngine {
     }
 
     private func startAudioTap() {
+        installTapOnInputNode()
+        audioEngine.prepare()
+        do {
+            try audioEngine.start()
+        } catch {
+            audioEngine.stop()
+            audioEngine.reset()
+            installTapOnInputNode()
+            audioEngine.prepare()
+            do {
+                try audioEngine.start()
+            } catch {
+                onError?("麦克风启动失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func installTapOnInputNode() {
         let inputNode = audioEngine.inputNode
         let format = inputNode.outputFormat(forBus: 0)
+        let inputRate = format.sampleRate > 0 ? format.sampleRate : 48000.0
+        let step = inputRate / 16000.0
         inputNode.removeTap(onBus: 0)
         inputNode.installTap(onBus: 0, bufferSize: 512, format: format) { [weak self] buffer, _ in
             guard let self, self.isRunning else { return }
             self.recognitionRequest?.append(buffer)
 
-            // Compute RMS level for live waveform bar
+            // Compute throttled RMS level (~12Hz) + optional 16kHz audio feed for offline .m4a recording
             if let channelData = buffer.floatChannelData?[0] {
                 let frames = Int(buffer.frameLength)
+                guard frames > 0 else { return }
                 var sum: Float = 0
                 for i in 0..<frames {
                     sum += channelData[i] * channelData[i]
                 }
-                let rms = sqrt(sum / Float(max(frames, 1)))
-                DispatchQueue.main.async {
-                    self.onLevel?(rms)
+                let rms = sqrt(sum / Float(frames))
+                let now = CFAbsoluteTimeGetCurrent()
+                if now - self.lastLevelDispatchAt >= 0.08 {
+                    self.lastLevelDispatchAt = now
+                    DispatchQueue.main.async {
+                        self.onLevel?(rms)
+                    }
+                }
+                if let audioCb = self.onAudio16k {
+                    let outCount = max(1, Int(Double(frames) / step))
+                    var out = [Float](repeating: 0, count: outCount)
+                    for i in 0..<outCount {
+                        let idx = min(frames - 1, Int(Double(i) * step))
+                        out[i] = max(-1.0, min(1.0, channelData[idx] * 2.5))
+                    }
+                    audioCb(out)
                 }
             }
-        }
-
-        audioEngine.prepare()
-        do {
-            try audioEngine.start()
-        } catch {
-            onError?("麦克风启动失败：\(error.localizedDescription)")
         }
     }
 
@@ -293,7 +325,7 @@ final class NativeSpeechEngine {
         }
     }
 
-    func stop() {
+    func stop(deactivateSession: Bool = true) {
         isRunning = false
         pauseTimer?.invalidate()
         pauseTimer = nil
@@ -311,7 +343,9 @@ final class NativeSpeechEngine {
         recognitionRequest = nil
         recognitionTask = nil
 
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        if deactivateSession {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
         DispatchQueue.main.async {
             self.onLevel?(0)
         }

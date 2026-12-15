@@ -156,64 +156,82 @@ struct AssistantChatView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
-                    if vm.activeSession.chat.isEmpty {
-                        VStack(spacing: 10) {
-                            Image(systemName: "sparkles")
-                                .font(.largeTitle)
-                                .foregroundStyle(Color.blue)
-                            Text("AI 意大利语课堂助教")
-                                .font(.headline)
-                            Text("已关联当前 \(vm.activeSession.segments.count) 条双语实录，随时追问。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        if vm.activeSession.chat.isEmpty {
+                            VStack(spacing: 10) {
+                                Image(systemName: "sparkles")
+                                    .font(.largeTitle)
+                                    .foregroundStyle(Color.blue)
+                                Text("AI 意大利语课堂助教")
+                                    .font(.headline)
+                                Text("已关联当前 \(vm.activeSession.segments.count) 条双语实录，随时追问。")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
 
-                            VStack(spacing: 8) {
-                                ForEach(quickPrompts, id: \.self) { p in
-                                    Button {
-                                        Task { await vm.askAssistant(p) }
-                                    } label: {
-                                        Text(p)
-                                            .font(.footnote)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                            .padding(12)
-                                            .background(Color.white)
-                                            .foregroundStyle(Color.primary)
-                                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                                VStack(spacing: 8) {
+                                    ForEach(quickPrompts, id: \.self) { p in
+                                        Button {
+                                            Task { await vm.askAssistant(p) }
+                                        } label: {
+                                            Text(p)
+                                                .font(.footnote)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                                .padding(12)
+                                                .background(Color.white)
+                                                .foregroundStyle(Color.primary)
+                                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                                        }
                                     }
                                 }
+                                .padding(.top, 8)
                             }
-                            .padding(.top, 8)
-                        }
-                        .padding(.top, 30)
-                    } else {
-                        ForEach(vm.activeSession.chat) { msg in
-                            HStack {
-                                if msg.isUser { Spacer(minLength: 40) }
-                                Text(msg.content)
-                                    .font(.subheadline)
-                                    .padding(12)
-                                    .background(msg.isUser ? Color.blue : Color.white)
-                                    .foregroundStyle(msg.isUser ? Color.white : Color.primary)
-                                    .clipShape(RoundedRectangle(cornerRadius: 14))
-                                    .textSelection(.enabled)
-                                if !msg.isUser { Spacer(minLength: 40) }
+                            .padding(.top, 30)
+                        } else {
+                            ForEach(vm.activeSession.chat) { msg in
+                                HStack {
+                                    if msg.isUser { Spacer(minLength: 40) }
+                                    Text(msg.content)
+                                        .font(.subheadline)
+                                        .padding(12)
+                                        .background(msg.isUser ? Color.blue : Color.white)
+                                        .foregroundStyle(msg.isUser ? Color.white : Color.primary)
+                                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                                        .textSelection(.enabled)
+                                    if !msg.isUser { Spacer(minLength: 40) }
+                                }
                             }
                         }
-                    }
 
-                    if vm.isAskingAI {
-                        HStack(spacing: 8) {
-                            ProgressView()
-                            Text("\(vm.settings.aiProvider.label) 回答中…")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                        if vm.isAskingAI {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                Text("\(vm.settings.aiProvider.label) 回答中…")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(10)
                         }
-                        .padding(10)
+
+                        Color.clear
+                            .frame(height: 1)
+                            .id("CHAT_BOTTOM")
+                    }
+                    .padding(14)
+                }
+                .onChange(of: vm.activeSession.chat.count) { _, _ in
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        proxy.scrollTo("CHAT_BOTTOM", anchor: .bottom)
                     }
                 }
-                .padding(14)
+                .onChange(of: vm.isAskingAI) { _, asking in
+                    if asking {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            proxy.scrollTo("CHAT_BOTTOM", anchor: .bottom)
+                        }
+                    }
+                }
             }
 
             HStack(spacing: 8) {
@@ -288,14 +306,24 @@ struct HomeDashboardView: View {
         }
     }
 
-    private var groupedByDate: [(dayKey: String, sessions: [LectureSession])] {
+    private static let dayHeaderFormatter: DateFormatter = {
         let fmt = DateFormatter()
         fmt.locale = Locale(identifier: "zh_CN")
         fmt.dateFormat = "M月d日 EEEE"
+        return fmt
+    }()
+
+    private static let clockTimeFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "HH:mm"
+        return fmt
+    }()
+
+    private var groupedByDate: [(dayKey: String, sessions: [LectureSession])] {
         var order: [String] = []
         var dict: [String: [LectureSession]] = [:]
         for s in filtered {
-            let key = fmt.string(from: s.createdAt)
+            let key = Self.dayHeaderFormatter.string(from: s.createdAt)
             if dict[key] == nil {
                 order.append(key)
                 dict[key] = []
@@ -922,9 +950,7 @@ struct HomeDashboardView: View {
     }
 
     private func formatClockTime(_ date: Date) -> String {
-        let fmt = DateFormatter()
-        fmt.dateFormat = "HH:mm"
-        return fmt.string(from: date)
+        Self.clockTimeFormatter.string(from: date)
     }
 
     private func formatDurationLabel(_ sec: Int, segmentsCount: Int) -> String {

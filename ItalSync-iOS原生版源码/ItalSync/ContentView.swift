@@ -247,17 +247,7 @@ struct ContentView: View {
                 }
 
                 if vm.isRecording {
-                    Button {
-                        vm.pipManager.togglePiP()
-                    } label: {
-                        Image(systemName: vm.pipManager.isPiPActive ? "pip.exit" : "pip.enter")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(vm.pipManager.isPiPActive ? Color.blue : Color(white: 0.3))
-                            .frame(width: 34, height: 34)
-                            .background(Color.white)
-                            .clipShape(Circle())
-                            .shadow(color: Color.black.opacity(0.04), radius: 4, y: 1)
-                    }
+                    PiPToggleButton(pipManager: vm.pipManager)
                 }
 
                 Button {
@@ -391,6 +381,25 @@ struct ContentView: View {
             NotesView()
         default:
             AssistantChatView()
+        }
+    }
+}
+
+/// Observes `pipManager.$isPiPActive` directly so the floating-window button icon updates immediately.
+private struct PiPToggleButton: View {
+    @ObservedObject var pipManager: FloatingSubtitlePiPManager
+
+    var body: some View {
+        Button {
+            pipManager.togglePiP()
+        } label: {
+            Image(systemName: pipManager.isPiPActive ? "pip.exit" : "pip.enter")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(pipManager.isPiPActive ? Color.blue : Color(white: 0.3))
+                .frame(width: 34, height: 34)
+                .background(Color.white)
+                .clipShape(Circle())
+                .shadow(color: Color.black.opacity(0.04), radius: 4, y: 1)
         }
     }
 }

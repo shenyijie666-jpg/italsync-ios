@@ -49,6 +49,9 @@ struct SettingsSheetView: View {
                     }
                 }
             }
+            .onDisappear {
+                vm.saveAll()
+            }
         }
     }
 

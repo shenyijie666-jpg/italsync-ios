@@ -57,8 +57,7 @@ final class LectureViewModel: ObservableObject {
     private var activeUtteranceStartSec: Int? = nil
     private var interimRevision: Int = 0
     private var interimGeminiAppliedRevision: Int = 0
-    private var interimAiTasks: [Task<Void, Never>] = []
-    private var inFlightInterimCount: Int = 0
+    private var interimAiTasks: [UUID: Task<Void, Never>] = [:]
     private var lastInterimAiStartedAt: Date = .distantPast
     private var lastSentInterimText: String = ""
     private var lastAiTranslatedItalian: String = ""
@@ -283,7 +282,12 @@ final class LectureViewModel: ObservableObject {
         }
         let items = activeGlossary?.items ?? []
         let dir = activeSession.direction
-        let prevCtx = activeSession.segments.suffix(2).dropLast().map(\.original).joined(separator: " ")
+        let prevCtx: String = {
+            if let idx = activeSession.segments.firstIndex(where: { $0.id == segmentId }), idx > 0 {
+                return activeSession.segments[idx - 1].original
+            }
+            return activeSession.segments.suffix(2).dropLast().map(\.original).joined(separator: " ")
+        }()
         let existingDraftLen: Int = {
             if let seg = activeSession.segments.first(where: { $0.id == segmentId }),
                seg.translation != "…" {
@@ -316,18 +320,25 @@ final class LectureViewModel: ObservableObject {
                     seg.isAiPolished = true
                 }
                 refreshFloatingSubtitle()
-            } else {
+            } else if existingDraftLen == 0 {
                 enqueueOfflineFallback(segmentId: segmentId, text: original)
             }
         } catch {
-            enqueueOfflineFallback(segmentId: segmentId, text: original)
+            // Only overwrite with Apple offline translation if we don't already have a usable live AI draft!
+            if existingDraftLen == 0 {
+                enqueueOfflineFallback(segmentId: segmentId, text: original)
+            }
         }
     }
 
     private func dispatchInterimTranslation(text: String, utteranceId: UUID, revision: Int) {
         self.scheduleRealtimeGeminiInterim(text: text, utteranceId: utteranceId, revision: revision)
-        self.pendingInterimText = text
-        self.wakeContinuation?.yield(())
+        // Once live AI owns this utterance, skip waking Apple's local engine to save CPU/battery!
+        let aiActive = settings.aiAutoPolish && !settings.activeAiKey.isEmpty
+        if !aiActive || interimGeminiAppliedRevision == 0 {
+            self.pendingInterimText = text
+            self.wakeContinuation?.yield(())
+        }
     }
 
     private func scheduleRealtimeGeminiInterim(text: String, utteranceId: UUID, revision: Int) {
@@ -339,13 +350,14 @@ final class LectureViewModel: ObservableObject {
 
         // 2-Slot Overlapped HTTP/2 Pipelining:
         // - Slot 1 launches IMMEDIATELY (0ms wait)
-        // - Slot 2 overlaps 0.25s later WITHOUT cancelling Slot 1 -> cuts visible cadence from ~0.5s (2-3 words) down to ~0.25s (1 word at a time!)
+        // - Slot 2 overlaps 0.18s later WITHOUT cancelling Slot 1 -> 1 word at a time cadence!
         // - Safety valve: 3.5s so Italy->China DeepSeek calls are never killed prematurely
         let elapsed = Date().timeIntervalSince(lastInterimAiStartedAt)
         let charDelta = abs(text.count - lastSentInterimText.count)
-        if inFlightInterimCount == 0 {
+        let inFlight = interimAiTasks.count
+        if inFlight == 0 {
             launchGeminiInterimTask(text: text, utteranceId: utteranceId, revision: revision)
-        } else if inFlightInterimCount == 1 && elapsed >= 0.18 && charDelta >= 2 {
+        } else if inFlight == 1 && elapsed >= 0.18 && charDelta >= 2 {
             // Ultra-responsive 0.18s overlapped slot: incremental suffix calls only output 2-5 tokens (fast & cheap!)
             launchGeminiInterimTask(text: text, utteranceId: utteranceId, revision: revision)
         } else if elapsed > 3.5 {
@@ -355,16 +367,15 @@ final class LectureViewModel: ObservableObject {
     }
 
     private func cancelAllInterimAiTasks() {
-        for t in interimAiTasks { t.cancel() }
+        for t in interimAiTasks.values { t.cancel() }
         interimAiTasks.removeAll()
-        inFlightInterimCount = 0
     }
 
     private func launchGeminiInterimTask(text: String, utteranceId: UUID, revision: Int) {
         let key = settings.activeAiKey
         guard !key.isEmpty else { return }
 
-        inFlightInterimCount += 1
+        let taskId = UUID()
         lastInterimAiStartedAt = Date()
         lastSentInterimText = text
 
@@ -390,6 +401,19 @@ final class LectureViewModel: ObservableObject {
 
         let task = Task { [weak self] in
             guard let self else { return }
+            defer {
+                self.interimAiTasks.removeValue(forKey: taskId)
+                if self.interimAiTasks.isEmpty,
+                   self.activeUtteranceId == utteranceId,
+                   !self.latestInterimTextForGemini.isEmpty,
+                   self.latestInterimTextForGemini != self.lastSentInterimText {
+                    self.launchGeminiInterimTask(
+                        text: self.latestInterimTextForGemini,
+                        utteranceId: utteranceId,
+                        revision: self.interimRevision
+                    )
+                }
+            }
             do {
                 if canIncrementalAppend {
                     let appended = try await GeminiService.streamAppendTranslate(
@@ -466,22 +490,8 @@ final class LectureViewModel: ObservableObject {
             } catch {
                 // Silent fallback: keep existing preview cleanly if AI is busy or offline
             }
-
-            self.inFlightInterimCount = max(0, self.inFlightInterimCount - 1)
-            if self.inFlightInterimCount == 0 {
-                self.interimAiTasks.removeAll()
-                if self.activeUtteranceId == utteranceId,
-                   !self.latestInterimTextForGemini.isEmpty,
-                   self.latestInterimTextForGemini != self.lastSentInterimText {
-                    self.launchGeminiInterimTask(
-                        text: self.latestInterimTextForGemini,
-                        utteranceId: utteranceId,
-                        revision: self.interimRevision
-                    )
-                }
-            }
         }
-        interimAiTasks.append(task)
+        interimAiTasks[taskId] = task
     }
 
     /// Cleanly appends newly streamed suffix onto `base`, stripping any accidental duplicate prefix/overlap.
@@ -531,6 +541,9 @@ final class LectureViewModel: ObservableObject {
                 self.activeUtteranceStartSec = Int(Date().timeIntervalSince(self.startTime)) + self.baseElapsed
                 self.interimGeminiAppliedRevision = 0
                 self.previousInterimWords = []
+                self.lastSentInterimText = ""
+                self.lastAiTranslatedItalian = ""
+                self.latestInterimTextForGemini = ""
             }
             self.interimRevision += 1
             self.interimOriginal = text
@@ -980,12 +993,24 @@ final class LectureViewModel: ObservableObject {
         saveAll()
 
         isAskingAI = true
+        var contextSegments = activeSession.segments
+        let liveOrig = interimOriginal.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !liveOrig.isEmpty {
+            let liveTrans = interimTranslation.trimmingCharacters(in: .whitespacesAndNewlines)
+            contextSegments.append(
+                TranscriptSegment(
+                    elapsedSec: elapsedSec,
+                    original: liveOrig,
+                    translation: liveTrans.isEmpty ? "（正在实时翻译）" : liveTrans
+                )
+            )
+        }
         do {
             let reply = try await GeminiService.askAssistant(
                 apiKey: key,
                 model: settings.activeAiModel,
                 title: activeSession.title,
-                segments: activeSession.segments,
+                segments: contextSegments,
                 history: activeSession.chat.dropLast(),
                 question: q,
                 provider: settings.aiProvider,
@@ -1044,21 +1069,29 @@ final class LectureViewModel: ObservableObject {
         }
     }
 
-    /// Coalesces disk writes to at most once every 3s on a background thread so 2-hour lectures NEVER freeze the UI!
+    private static var sessionsFileURL: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        return docs.appendingPathComponent("italsync_sessions_v1.json")
+    }
+
+    /// Coalesces disk writes to at most once every 3s on a background thread so 2-hour lectures NEVER freeze the UI,
+    /// and stores large sessions in Documents JSON (avoids iOS 4MB UserDefaults ceiling over an entire semester!).
     private func scheduleDebouncedSave() {
         saveDebounceTask?.cancel()
         let sessionsSnap = sessions
         let foldersSnap = folders
         let settingsSnap = settings
         let glossariesSnap = glossaries
-        let sKey = sessionsKey
+        let fileURL = Self.sessionsFileURL
         let fKey = foldersKey
         let setKey = settingsKey
         let gKey = glossariesKey
         saveDebounceTask = Task.detached(priority: .utility) {
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             if Task.isCancelled { return }
-            if let d = try? JSONEncoder().encode(sessionsSnap) { UserDefaults.standard.set(d, forKey: sKey) }
+            if let d = try? JSONEncoder().encode(sessionsSnap) {
+                try? d.write(to: fileURL, options: .atomic)
+            }
             if let d = try? JSONEncoder().encode(foldersSnap) { UserDefaults.standard.set(d, forKey: fKey) }
             if let d = try? JSONEncoder().encode(settingsSnap) { UserDefaults.standard.set(d, forKey: setKey) }
             if let d = try? JSONEncoder().encode(glossariesSnap) { UserDefaults.standard.set(d, forKey: gKey) }
@@ -1067,16 +1100,28 @@ final class LectureViewModel: ObservableObject {
 
     func saveAll() {
         saveDebounceTask?.cancel()
-        if let d = try? JSONEncoder().encode(sessions) { UserDefaults.standard.set(d, forKey: sessionsKey) }
+        if let d = try? JSONEncoder().encode(sessions) {
+            do {
+                try d.write(to: Self.sessionsFileURL, options: .atomic)
+                UserDefaults.standard.removeObject(forKey: sessionsKey)
+            } catch {
+                UserDefaults.standard.set(d, forKey: sessionsKey)
+            }
+        }
         if let d = try? JSONEncoder().encode(folders) { UserDefaults.standard.set(d, forKey: foldersKey) }
         if let d = try? JSONEncoder().encode(settings) { UserDefaults.standard.set(d, forKey: settingsKey) }
         if let d = try? JSONEncoder().encode(glossaries) { UserDefaults.standard.set(d, forKey: glossariesKey) }
     }
 
     private func loadAll() {
-        if let d = UserDefaults.standard.data(forKey: sessionsKey),
+        if let d = try? Data(contentsOf: Self.sessionsFileURL),
            let decoded = try? JSONDecoder().decode([LectureSession].self, from: d) {
             sessions = decoded
+        } else if let d = UserDefaults.standard.data(forKey: sessionsKey),
+                  let decoded = try? JSONDecoder().decode([LectureSession].self, from: d) {
+            sessions = decoded
+            // Seamlessly migrate legacy UserDefaults sessions to Documents file
+            try? d.write(to: Self.sessionsFileURL, options: .atomic)
         }
         if let d = UserDefaults.standard.data(forKey: foldersKey),
            let decoded = try? JSONDecoder().decode([CourseFolder].self, from: d) {

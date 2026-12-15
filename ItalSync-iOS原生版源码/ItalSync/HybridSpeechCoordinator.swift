@@ -26,21 +26,24 @@ final class HybridSpeechCoordinator: NSObject {
     private var useStrongVoiceIsolation = false
 
     private var activeBackend: ActiveEngineBadge = .idle
+    private var isDeepgramSocketConnected = false
     private var reconnectTimer: Timer?
     private var watchdogTimer: Timer?
     private var lastTranscriptAt: Date = Date()
     private var lastConnectedAt: Date = Date()
+    private let statsLock = NSLock()
     private var lastAudioTapAt: CFAbsoluteTime = 0
     private var silentBuffersInRow: Int = 0
     private var voiceBuffersSinceTranscript: Int = 0
     private let audioWriter = LectureAudioWriter()
     private var isRecordingAudioToFile: Bool = false
 
-    // Studio-Grade Classroom DSP (100Hz High-Pass + Noise-Floor-Aware Linear AGC)
+    // Studio-Grade Lecture Hall DSP (120Hz De-Boom HPF + Consonant Clarity Pre-Emphasis + Anti-Reverb-Pumping Leveler)
     private var hpPrevIn: Float = 0
     private var hpPrevOut: Float = 0
-    private var agcGain: Float = 1.6
-    private var noiseFloorRms: Float = 0.004
+    private var preEmphPrev: Float = 0
+    private var ambientNoiseFloor: Float = 0.0025
+    private var agcGain: Float = 5.0
     private var lastLevelDispatchAt: CFAbsoluteTime = 0
 
     // Local WhisperKit rolling VAD buffer (16kHz Float32)
@@ -81,6 +84,12 @@ final class HybridSpeechCoordinator: NSObject {
             name: AVAudioSession.interruptionNotification,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAudioRouteChange(_:)),
+            name: AVAudioSession.routeChangeNotification,
+            object: nil
+        )
     }
 
     deinit {
@@ -103,15 +112,44 @@ final class HybridSpeechCoordinator: NSObject {
         }
     }
 
+    @objc private func handleAudioRouteChange(_ notification: Notification) {
+        guard isRunning,
+              let info = notification.userInfo,
+              let reasonVal = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
+              let reason = AVAudioSession.RouteChangeReason(rawValue: reasonVal) else { return }
+        switch reason {
+        case .oldDeviceUnavailable, .newDeviceAvailable, .override, .wakeFromSleep:
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                guard let self, self.isRunning else { return }
+                if self.activeBackend == .cloudDeepgram || self.activeBackend == .localWhisper {
+                    self.startSharedAudioEngine()
+                }
+            }
+        default:
+            break
+        }
+    }
+
+    private func resetSpeechStats(touchTapTime: Bool = false) {
+        statsLock.lock()
+        voiceBuffersSinceTranscript = 0
+        silentBuffersInRow = 0
+        if touchTapTime {
+            lastAudioTapAt = CFAbsoluteTimeGetCurrent()
+        }
+        statsLock.unlock()
+    }
+
     private func wireCallbacks() {
         deepgram.onConnected = { [weak self] in
             guard let self, self.isRunning else { return }
+            self.isDeepgramSocketConnected = true
             self.reconnectTimer?.invalidate()
             self.reconnectTimer = nil
             self.lastConnectedAt = Date()
             self.lastTranscriptAt = Date()
-            self.voiceBuffersSinceTranscript = 0
-            self.stopAppleFallbackIfNeeded()
+            self.resetSpeechStats()
+            self.stopAppleFallbackIfNeeded(deactivateSession: false)
             self.clearWhisperBuffer()
             self.ensureSharedAudioEngineRunning()
             self.setBackend(.cloudDeepgram)
@@ -119,24 +157,29 @@ final class HybridSpeechCoordinator: NSObject {
         deepgram.onInterim = { [weak self] text in
             guard let self, self.activeBackend == .cloudDeepgram else { return }
             self.lastTranscriptAt = Date()
+            self.statsLock.lock()
             self.voiceBuffersSinceTranscript = 0
+            self.statsLock.unlock()
             self.onInterim?(text)
         }
         deepgram.onFinal = { [weak self] text in
             guard let self, self.activeBackend == .cloudDeepgram else { return }
             self.lastTranscriptAt = Date()
+            self.statsLock.lock()
             self.voiceBuffersSinceTranscript = 0
+            self.statsLock.unlock()
             self.onFinal?(text)
         }
         deepgram.onDisconnected = { [weak self] reason in
             guard let self, self.isRunning else { return }
+            self.isDeepgramSocketConnected = false
             if self.currentMode == .autoHybrid {
-                self.onError?("Deepgram 不可用(\(reason ?? "未知原因"))，已切本地")
+                self.onError?("Deepgram 不可用(\(reason ?? "网络波动"))，已切本地，正在自动重连…")
                 self.switchToLocalOffline()
                 self.scheduleDeepgramReconnect()
             } else if self.currentMode == .cloudDeepgram {
                 let detail = reason.map { " (\($0))" } ?? ""
-                self.onError?("Deepgram 连接中断\(detail)，正在尝试重连…")
+                self.onError?("Deepgram 连接中断\(detail)，正在自动重连…")
                 self.scheduleDeepgramReconnect()
             }
         }
@@ -152,6 +195,10 @@ final class HybridSpeechCoordinator: NSObject {
         appleFallback.onLevel = { [weak self] rms in
             guard let self, self.activeBackend == .localApple else { return }
             self.onLevel?(rms)
+        }
+        appleFallback.onAudio16k = { [weak self] samples in
+            guard let self, self.activeBackend == .localApple, self.isRecordingAudioToFile else { return }
+            self.audioWriter.append(samples: samples)
         }
     }
 
@@ -176,11 +223,10 @@ final class HybridSpeechCoordinator: NSObject {
         self.preferOnDeviceApple = preferOnDeviceApple
         self.useStrongVoiceIsolation = strongVoiceIsolation
         self.isRunning = true
+        self.isDeepgramSocketConnected = false
         self.lastTranscriptAt = Date()
         self.lastConnectedAt = Date()
-        self.lastAudioTapAt = CFAbsoluteTimeGetCurrent()
-        self.silentBuffersInRow = 0
-        self.voiceBuffersSinceTranscript = 0
+        self.resetSpeechStats(touchTapTime: true)
         if let recName = recordingFileName {
             self.audioWriter.start(fileName: recName)
             self.isRecordingAudioToFile = true
@@ -223,7 +269,7 @@ final class HybridSpeechCoordinator: NSObject {
         Task { @MainActor in
             let whisperReady = self.whisperManager?.isReadyInMemory ?? false
             if whisperReady {
-                self.stopAppleFallbackIfNeeded()
+                self.stopAppleFallbackIfNeeded(deactivateSession: false)
                 self.ensureSharedAudioEngineRunning()
                 self.clearWhisperBuffer()
                 self.setBackend(.localWhisper)
@@ -240,8 +286,8 @@ final class HybridSpeechCoordinator: NSObject {
 
     private func scheduleDeepgramReconnect() {
         guard isRunning, !deepgramKey.isEmpty, reconnectTimer == nil else { return }
-        reconnectTimer = Timer.scheduledTimer(withTimeInterval: 12.0, repeats: true) { [weak self] _ in
-            guard let self, self.isRunning, self.isNetworkOnline, self.activeBackend != .cloudDeepgram else { return }
+        reconnectTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+            guard let self, self.isRunning, self.isNetworkOnline, !self.isDeepgramSocketConnected else { return }
             self.deepgram.connect(apiKey: self.deepgramKey, direction: self.currentDirection, keyterms: self.activeKeyterms)
         }
     }
@@ -253,9 +299,9 @@ final class HybridSpeechCoordinator: NSObject {
         }
     }
 
-    private func stopAppleFallbackIfNeeded() {
+    private func stopAppleFallbackIfNeeded(deactivateSession: Bool = true) {
         if activeBackend == .localApple {
-            appleFallback.stop()
+            appleFallback.stop(deactivateSession: deactivateSession)
         }
     }
 
@@ -272,29 +318,39 @@ final class HybridSpeechCoordinator: NSObject {
             let nowMono = CFAbsoluteTimeGetCurrent()
             let nowDate = Date()
 
+            self.statsLock.lock()
+            let lastTap = self.lastAudioTapAt
+            let voiceBufs = self.voiceBuffersSinceTranscript
+            let silentBufs = self.silentBuffersInRow
+            self.statsLock.unlock()
+
             // 1. Detect silent iOS AVAudioEngine stall (even if `audioEngine.isRunning` still claims true!)
             if self.activeBackend == .cloudDeepgram || self.activeBackend == .localWhisper {
-                if !self.audioEngine.isRunning || (nowMono - self.lastAudioTapAt) > 4.5 {
+                if !self.audioEngine.isRunning || (nowMono - lastTap) > 4.5 {
                     self.startSharedAudioEngine()
                 }
             }
 
-            // 2. Fast Zombie WebSocket Recovery (12s instead of waiting 1-2 minutes for carrier NAT timeout!)
+            // 2. Accurate Zombie WebSocket Recovery:
+            //    Only triggers after genuine sustained foreground speech (>1.3s above ambient noise floor)
+            //    with 25s of zero Deepgram responses — NEVER false-triggers on quiet classroom pauses!
             if self.activeBackend == .cloudDeepgram &&
+                self.isDeepgramSocketConnected &&
                 self.isNetworkOnline &&
                 !self.deepgramKey.isEmpty {
-                let stalledDuringSpeech = self.voiceBuffersSinceTranscript >= 35 &&
-                    nowDate.timeIntervalSince(self.lastTranscriptAt) > 12.0
+                let stalledDuringSpeech = voiceBufs >= 120 &&
+                    nowDate.timeIntervalSince(self.lastTranscriptAt) > 25.0
                 // 3. Proactive seamless NAT refresh after 28 minutes ONLY during a quiet pause (>1.5s silence)
                 let proactiveSilentRefresh = nowDate.timeIntervalSince(self.lastConnectedAt) > 1680.0 &&
-                    self.silentBuffersInRow >= 45
+                    silentBufs >= 120
 
                 if stalledDuringSpeech || proactiveSilentRefresh {
                     self.lastTranscriptAt = nowDate
                     self.lastConnectedAt = nowDate
-                    self.voiceBuffersSinceTranscript = 0
-                    self.silentBuffersInRow = 0
-                    self.startSharedAudioEngine()
+                    self.resetSpeechStats()
+                    if stalledDuringSpeech {
+                        self.startSharedAudioEngine()
+                    }
                     self.deepgram.connect(
                         apiKey: self.deepgramKey,
                         direction: self.currentDirection,
@@ -305,27 +361,26 @@ final class HybridSpeechCoordinator: NSObject {
         }
     }
 
-    private func configureDirectionalFarFieldMic(session: AVAudioSession) {
-        // Select built-in high-sensitivity mic with directional cardioid/subcardioid polar pattern
-        // so distant professor voices are captured clearly while rejecting side/rear room chatter.
-        guard let builtInMic = session.availableInputs?.first(where: { $0.portType == .builtInMic }) else { return }
+    private func configureFarFieldLectureMic(session: AVAudioSession) {
+        // Respect wired external / USB-C / headset mics if plugged in; otherwise select built-in omnidirectional mic
+        // (avoids `.front + .cardioid` pointing straight at the ceiling when iPhone lies flat on a classroom desk).
+        let inputs = session.availableInputs ?? []
+        let hasExternalWiredMic = inputs.contains {
+            $0.portType == .usbAudio || $0.portType == .lineIn || $0.portType == .headsetMic
+        }
+        guard !hasExternalWiredMic,
+              let builtInMic = inputs.first(where: { $0.portType == .builtInMic }) else { return }
         try? session.setPreferredInput(builtInMic)
-        guard let sources = builtInMic.dataSources, !sources.isEmpty else { return }
-
-        // Prefer front/top mic with cardioid or subcardioid polar pattern
-        let preferredSource = sources.first(where: { $0.orientation == .front })
-            ?? sources.first(where: { $0.orientation == .top })
-            ?? sources.first
-
-        if let src = preferredSource {
-            if let patterns = src.supportedPolarPatterns {
-                if patterns.contains(.cardioid) {
-                    try? src.setPreferredPolarPattern(.cardioid)
-                } else if patterns.contains(.subcardioid) {
-                    try? src.setPreferredPolarPattern(.subcardioid)
+        if let sources = builtInMic.dataSources, !sources.isEmpty {
+            let omniSource = sources.first(where: { $0.supportedPolarPatterns?.contains(.omnidirectional) == true })
+                ?? sources.first(where: { $0.orientation == .bottom })
+                ?? sources.first
+            if let src = omniSource {
+                if src.supportedPolarPatterns?.contains(.omnidirectional) == true {
+                    try? src.setPreferredPolarPattern(.omnidirectional)
                 }
+                try? builtInMic.setPreferredDataSource(src)
             }
-            try? builtInMic.setPreferredDataSource(src)
         }
     }
 
@@ -333,27 +388,52 @@ final class HybridSpeechCoordinator: NSObject {
         stopSharedAudioEngine()
         hpPrevIn = 0
         hpPrevOut = 0
-        agcGain = 1.6
-        noiseFloorRms = 0.004
+        preEmphPrev = 0
+        ambientNoiseFloor = 0.0025
+        agcGain = 5.0
         do {
             let session = AVAudioSession.sharedInstance()
-            // Default: `.videoRecording` preserves wideband far-field clarity without near-field VoIP voice gating!
-            // Optional: `.voiceChat` + VPIO for close-range noisy cafés/streets.
-            let audioMode: AVAudioSession.Mode = useStrongVoiceIsolation ? .voiceChat : .videoRecording
+            // Default: `.measurement` bypasses Apple's aggressive near-field voice gating so distant voices
+            // in reverberant Italian stone lecture halls are NEVER muted or swallowed!
+            // Optional: `.voiceChat` + VPIO for close-range noisy cafés (< 1m).
+            let audioMode: AVAudioSession.Mode = useStrongVoiceIsolation ? .voiceChat : .measurement
             try session.setCategory(
                 .playAndRecord,
                 mode: audioMode,
                 options: [.mixWithOthers, .defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
             )
             if !useStrongVoiceIsolation {
-                configureDirectionalFarFieldMic(session: session)
+                configureFarFieldLectureMic(session: session)
             }
             try session.setActive(true, options: .notifyOthersOnDeactivation)
+            // MUST set hardware input gain AFTER `setActive(true)` so iOS doesn't reset it on activation!
+            if !useStrongVoiceIsolation && session.isInputGainSettable {
+                try? session.setInputGain(1.0)
+            }
         } catch {
             onError?("音频会话启动失败：\(error.localizedDescription)")
             return
         }
 
+        installSharedAudioTap()
+        audioEngine.prepare()
+        do {
+            try audioEngine.start()
+        } catch {
+            // Cleanly reset CoreAudio graph once on hardware sample-rate / route mismatch errors
+            audioEngine.stop()
+            audioEngine.reset()
+            installSharedAudioTap()
+            audioEngine.prepare()
+            do {
+                try audioEngine.start()
+            } catch {
+                onError?("麦克风启动失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func installSharedAudioTap() {
         let inputNode = audioEngine.inputNode
         if useStrongVoiceIsolation {
             if !inputNode.isVoiceProcessingEnabled {
@@ -372,17 +452,19 @@ final class HybridSpeechCoordinator: NSObject {
         inputNode.installTap(onBus: 0, bufferSize: 512, format: hwFormat) { [weak self] buffer, _ in
             guard let self, self.isRunning else { return }
             guard let floatPtr = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return }
-            self.lastAudioTapAt = CFAbsoluteTimeGetCurrent()
+            let nowTime = CFAbsoluteTimeGetCurrent()
 
             let inCount = Int(buffer.frameLength)
             let outCount = max(1, Int(Double(inCount) / step))
-            var hpFloats = [Float](repeating: 0, count: outCount)
+            var cleanFloats = [Float](repeating: 0, count: outCount)
             var rawSumSq: Float = 0
 
-            // Stage 1: Anti-Aliased 5-Tap FIR Low-Pass Downsampler (48kHz -> 16kHz) + 100Hz High-Pass Filter
-            // Eliminates 8-24kHz aliasing distortion that previously garbled Italian consonants in noisy rooms!
+            // Stage 1: Anti-Aliased 5-Tap FIR Low-Pass Downsampler (48kHz -> 16kHz)
+            //        + 120Hz De-Boom High-Pass Filter (preserves male/female Italian voices while cutting hall bass boom)
+            //        + Gentle Consonant Presence Pre-Emphasis (lifts 2-5kHz consonants above muddy stone-hall reverb!)
             var prevIn = self.hpPrevIn
             var prevOut = self.hpPrevOut
+            var prevPre = self.preEmphPrev
             let lastValid = inCount - 1
             for i in 0..<outCount {
                 let center = Int(Double(i) * step)
@@ -397,39 +479,52 @@ final class HybridSpeechCoordinator: NSObject {
                     + 0.20 * floatPtr[i_p1]
                     + 0.10 * floatPtr[i_p2]
 
-                let y = 0.96 * (prevOut + x - prevIn)
+                // 120Hz HPF at 16kHz (a = 0.955) removes room rumble & desk thumps without thinning vocal pitch
+                let y = 0.955 * (prevOut + x - prevIn)
                 prevIn = x
                 prevOut = y
-                hpFloats[i] = y
-                rawSumSq += y * y
+
+                // Gentle presence tilt (0.35): boosts distant Italian consonants cleanly above low-mid room reverb
+                let z = y - 0.35 * prevPre
+                prevPre = y
+
+                cleanFloats[i] = z
+                rawSumSq += z * z
             }
             self.hpPrevIn = prevIn
             self.hpPrevOut = prevOut
+            self.preEmphPrev = prevPre
 
             let rawRms = sqrt(rawSumSq / Float(outCount))
 
-            // Stage 2: Noise-Floor-Aware Clean Linear AGC (ZERO nonlinear tanh distortion!)
-            // Tracks ambient room noise floor so steady street/classroom chatter is NEVER pumped up,
-            // while distant voices above the noise floor receive clean, crisp linear gain up to 5.5x.
-            if rawRms < self.noiseFloorRms {
-                self.noiseFloorRms = self.noiseFloorRms * 0.92 + rawRms * 0.08
+            // Track slow ambient noise floor (drops fast in quiet moments, rises very slowly so speech doesn't raise it)
+            if rawRms < self.ambientNoiseFloor {
+                self.ambientNoiseFloor = self.ambientNoiseFloor * 0.92 + rawRms * 0.08
             } else {
-                self.noiseFloorRms = self.noiseFloorRms * 0.996 + rawRms * 0.004
+                self.ambientNoiseFloor = min(0.03, self.ambientNoiseFloor * 0.997 + rawRms * 0.003)
             }
-            self.noiseFloorRms = max(0.0008, min(0.035, self.noiseFloorRms))
+            let isClearSpeechBurst = rawRms > max(0.0055, self.ambientNoiseFloor * 2.2)
 
-            let isSpeechAboveNoise = rawRms > max(0.0018, self.noiseFloorRms * 1.45)
-            let targetRms: Float = 0.10
-            if isSpeechAboveNoise {
-                let desiredGain = min(5.5, max(1.0, targetRms / rawRms))
-                let alpha: Float = desiredGain < self.agcGain ? 0.35 : 0.06
-                self.agcGain = self.agcGain + alpha * (desiredGain - self.agcGain)
+            self.statsLock.lock()
+            self.lastAudioTapAt = nowTime
+            if isClearSpeechBurst {
                 self.voiceBuffersSinceTranscript += 1
                 self.silentBuffersInRow = 0
-            } else {
-                // Gently relax gain during noise/silence so background noise stays quiet
-                self.agcGain = self.agcGain + 0.03 * (1.2 - self.agcGain)
+            } else if rawRms < max(0.0025, self.ambientNoiseFloor * 1.4) {
                 self.silentBuffersInRow += 1
+            }
+            self.statsLock.unlock()
+
+            // Stage 2: Anti-Reverb-Pumping Broadcast Speech Leveler (up to +27 dB / 24x clean gain)
+            // Fast attack (0.28, ~35ms) prevents clipping on loud coughs/desk knocks;
+            // SLOW release (0.012, ~0.9s) tracks distant professor volume WITHOUT pumping up reverb tails between words!
+            let targetRms: Float = 0.16
+            if rawRms > 0.0008 {
+                let desiredGain = min(24.0, max(1.0, targetRms / rawRms))
+                let alpha: Float = desiredGain < self.agcGain ? 0.28 : 0.012
+                self.agcGain = self.agcGain + alpha * (desiredGain - self.agcGain)
+            } else {
+                self.agcGain = self.agcGain + 0.008 * (4.0 - self.agcGain)
             }
 
             let gain = self.agcGain
@@ -438,8 +533,8 @@ final class HybridSpeechCoordinator: NSObject {
             var outSumSq: Float = 0
 
             for i in 0..<outCount {
-                let linear = hpFloats[i] * gain
-                // Clean linear region [-0.88, 0.88] with gentle peak protection only above 0.88 (preserves neural ASR fidelity!)
+                let linear = cleanFloats[i] * gain
+                // Clean linear region [-0.88, 0.88] with gentle peak protection only above 0.88
                 let sample: Float
                 if linear > 0.88 {
                     sample = 0.88 + 0.12 * tanhf((linear - 0.88) / 0.12)
@@ -454,7 +549,6 @@ final class HybridSpeechCoordinator: NSObject {
             }
             let outRms = sqrt(outSumSq / Float(outCount))
             // Throttle UI audio meter updates to ~12fps so SwiftUI never lags during 2-hour lectures!
-            let nowTime = CFAbsoluteTimeGetCurrent()
             if nowTime - self.lastLevelDispatchAt >= 0.08 {
                 self.lastLevelDispatchAt = nowTime
                 DispatchQueue.main.async { self.onLevel?(outRms) }
@@ -470,13 +564,6 @@ final class HybridSpeechCoordinator: NSObject {
             } else if self.activeBackend == .localWhisper {
                 self.ingestWhisperSamples(floats, rms: outRms)
             }
-        }
-
-        audioEngine.prepare()
-        do {
-            try audioEngine.start()
-        } catch {
-            onError?("麦克风启动失败：\(error.localizedDescription)")
         }
     }
 
@@ -575,12 +662,13 @@ final class HybridSpeechCoordinator: NSObject {
 
     func stop(onRecordingFinished: ((String?) -> Void)? = nil) {
         isRunning = false
+        isDeepgramSocketConnected = false
         reconnectTimer?.invalidate()
         reconnectTimer = nil
         watchdogTimer?.invalidate()
         watchdogTimer = nil
         deepgram.disconnect(notify: false)
-        appleFallback.stop()
+        appleFallback.stop(deactivateSession: false)
         stopSharedAudioEngine()
         clearWhisperBuffer()
         setBackend(.idle)

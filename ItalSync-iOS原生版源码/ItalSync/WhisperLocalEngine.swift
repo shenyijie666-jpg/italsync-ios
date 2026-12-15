@@ -25,7 +25,16 @@ actor WhisperRunner {
                 .replacingOccurrences(of: "\\[.*?\\]", with: "", options: .regularExpression)
                 .replacingOccurrences(of: "\\(.*?\\)", with: "", options: .regularExpression)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            return joined.isEmpty ? nil : joined
+            let lower = joined.lowercased()
+            // Filter common Whisper silence hallucination boilerplate
+            if joined.isEmpty
+                || lower.contains("amara.org")
+                || lower.contains("sottotitoli")
+                || lower == "..."
+                || lower == "." {
+                return nil
+            }
+            return joined
         } catch {
             return nil
         }

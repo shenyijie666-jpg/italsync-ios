@@ -206,12 +206,18 @@ final class LectureAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
             return
         }
         do {
-            configurePlaybackAudioSession()
+            // Only activate `.playback` audio session when user actually starts playback
+            // (never hijack AVAudioSession merely by loading a saved lecture's metadata!).
+            if autoPlay {
+                configurePlaybackAudioSession()
+            }
             let p = try AVAudioPlayer(contentsOf: url)
             p.delegate = self
             p.enableRate = true
             p.rate = playbackRate
-            p.prepareToPlay()
+            if autoPlay {
+                p.prepareToPlay()
+            }
             player = p
             duration = p.duration
             currentTime = 0

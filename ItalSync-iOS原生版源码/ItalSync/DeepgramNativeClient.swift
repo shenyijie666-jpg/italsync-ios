@@ -9,6 +9,7 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
     private var task: URLSessionWebSocketTask?
     private var session: URLSession?
     private var keepAliveSource: DispatchSourceTimer?
+    private var silenceFlushTimer: DispatchSourceTimer?
     private var isConnected = false
     private var isSending = false
     private var lastSendStartedAt = Date.distantPast
@@ -17,7 +18,7 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
     private var lastConnectApiKey = ""
     private var lastConnectDirection: DirectionMode = .itToZh
     private var lastConnectKeyterms: [String] = []
-    private var triedNova2Fallback = false
+    private var fallbackStage = 0 // 0=nova-3+keyterm, 1=nova-3(clean), 2=nova-2
 
     var onConnected: (() -> Void)?
     var onInterim: ((String) -> Void)?
@@ -67,13 +68,12 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
             self.lastConnectApiKey = apiKey
             self.lastConnectDirection = direction
             self.lastConnectKeyterms = keyterms
-            // Nova-3 officially supports Italian (`it`) + Keyterm Prompting with superior noisy/outdoor accuracy!
-            // If handshake ever fails, `didCompleteWithError` auto-falls back cleanly to `nova-2` (without keyterms).
+            // Tier 0: Nova-3 + Italian (`it`) + keyterms -> Tier 1: Nova-3 clean (no keyterms) -> Tier 2: Nova-2
             if direction == .itToZh {
-                self.triedNova2Fallback = false
+                self.fallbackStage = 0
                 self.openSocketLocked(apiKey: apiKey, direction: direction, model: "nova-3", keyterms: keyterms)
             } else {
-                self.triedNova2Fallback = true
+                self.fallbackStage = 2
                 self.openSocketLocked(apiKey: apiKey, direction: direction, model: "nova-2", keyterms: [])
             }
         }
@@ -156,13 +156,14 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard task === self.task else { return }
         if let error {
-            // If nova-3 failed handshake before opening, automatically fall back to nova-2 once!
-            if !self.isConnected && !self.triedNova2Fallback && !self.lastConnectApiKey.isEmpty {
-                self.triedNova2Fallback = true
+            // 3-tier safe handshake fallback: NEVER drop down to nova-2 just because a keyterm was rejected!
+            if !self.isConnected && self.fallbackStage < 2 && !self.lastConnectApiKey.isEmpty {
+                self.fallbackStage += 1
+                let nextModel = (self.fallbackStage == 1) ? "nova-3" : "nova-2"
                 self.openSocketLocked(
                     apiKey: self.lastConnectApiKey,
                     direction: self.lastConnectDirection,
-                    model: "nova-2",
+                    model: nextModel,
                     keyterms: []
                 )
                 return
@@ -180,7 +181,7 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
                 // Strictly align drop count to 2-byte Int16 sample boundary so PCM16 never turns into static!
                 let drop = (self.pendingAudio.count - 64_000) & ~1
                 if drop > 0 {
-                    self.pendingAudio.removeFirst(drop)
+                    self.pendingAudio = Data(self.pendingAudio.dropFirst(drop))
                 }
             }
             self.drainSendQueueLocked()
@@ -189,8 +190,8 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
 
     private func drainSendQueueLocked() {
         guard isConnected, !isSending, let wsTask = task else { return }
-        // 30ms (960 bytes) frames: razor-fast word emergence while remaining stable on classroom 5G/Wi-Fi
-        guard pendingAudio.count >= 960 else { return }
+        // 50ms (1600 bytes) frames: instant word emergence while halving packet overhead on classroom Wi-Fi/5G
+        guard pendingAudio.count >= 1600 else { return }
 
         let chunk = pendingAudio
         pendingAudio.removeAll(keepingCapacity: true)
@@ -256,21 +257,34 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
               let type = obj["type"] as? String else { return }
 
         if type == "UtteranceEnd" {
-            // 1.4s full silence: commit unless it's a tiny incomplete dangling fragment (< 45 chars)
+            // 1.4s full silence: commit unless it's a tiny incomplete dangling fragment (< 45 chars),
+            // and arm a 3.0s safety flush timer so held fragments NEVER remain stuck if the speaker stops!
             if accumulatedFinal.count >= 45 || !Self.endsIncompletely(accumulatedFinal) {
+                cancelSilenceFlushLocked()
                 flushAccumulatedLocked()
+            } else if !accumulatedFinal.isEmpty {
+                armSilenceFlushLocked()
             }
             return
         }
 
         guard type == "Results",
               let channel = obj["channel"] as? [String: Any],
-              let alts = channel["alternatives"] as? [[String: Any]],
-              let transcript = (alts.first?["transcript"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !transcript.isEmpty else { return }
+              let alts = channel["alternatives"] as? [[String: Any]] else { return }
 
+        let transcript = (alts.first?["transcript"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let isFinal = (obj["is_final"] as? Bool) ?? false
         let speechFinal = (obj["speech_final"] as? Bool) ?? false
+
+        if transcript.isEmpty {
+            // Deepgram sends empty `speech_final: true` packets at natural pauses — never drop them!
+            if speechFinal && !accumulatedFinal.isEmpty {
+                processSmartSegmentationLocked(speechFinal: true)
+            }
+            return
+        }
+
+        cancelSilenceFlushLocked()
 
         if isFinal {
             accumulatedFinal = accumulatedFinal.isEmpty ? transcript : "\(accumulatedFinal) \(transcript)"
@@ -425,7 +439,27 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
         return nil
     }
 
+    private func armSilenceFlushLocked() {
+        silenceFlushTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 3.0)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.silenceFlushTimer?.cancel()
+            self.silenceFlushTimer = nil
+            self.flushAccumulatedLocked()
+        }
+        timer.resume()
+        silenceFlushTimer = timer
+    }
+
+    private func cancelSilenceFlushLocked() {
+        silenceFlushTimer?.cancel()
+        silenceFlushTimer = nil
+    }
+
     private func flushAccumulatedLocked() {
+        cancelSilenceFlushLocked()
         let trimmed = accumulatedFinal.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         accumulatedFinal = ""
@@ -439,7 +473,6 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
     }
 
     private func teardownLocked(notify: Bool, reason: String?) {
-        let wasConnected = isConnected
         isConnected = false
         isSending = false
         pendingAudio.removeAll(keepingCapacity: false)
@@ -453,7 +486,8 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
         session?.invalidateAndCancel()
         session = nil
 
-        if notify || wasConnected {
+        // Only emit onDisconnected on genuine errors/closures (NEVER on intentional reconnects where notify == false!)
+        if notify {
             DispatchQueue.main.async {
                 self.onDisconnected?(reason)
             }
@@ -461,10 +495,13 @@ final class DeepgramNativeClient: NSObject, URLSessionWebSocketDelegate {
     }
 
     static func testKey(_ apiKey: String) async throws {
-        let url = URL(string: "wss://api.deepgram.com/v1/listen?model=nova-2&language=it&encoding=linear16&sample_rate=16000")!
+        let url = URL(string: "wss://api.deepgram.com/v1/listen?model=nova-3&language=it&encoding=linear16&sample_rate=16000")!
         var req = URLRequest(url: url)
         req.setValue("Token \(apiKey.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
-        let sess = URLSession(configuration: .default)
+        req.timeoutInterval = 12
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 12
+        let sess = URLSession(configuration: cfg)
         let ws = sess.webSocketTask(with: req)
         ws.resume()
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in

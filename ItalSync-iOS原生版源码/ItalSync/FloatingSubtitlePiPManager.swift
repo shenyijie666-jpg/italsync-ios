@@ -57,7 +57,8 @@ final class FloatingSubtitlePiPManager: NSObject, ObservableObject {
         heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.isRecordingActive else { return }
-                self.renderFrame(force: true)
+                // Respect foreground 2.0s throttle (force: false) so CPU stays cool while inside the app
+                self.renderFrame(force: false)
             }
         }
     }

@@ -8,6 +8,32 @@ enum GeminiService {
     private static let geminiBase = "https://generativelanguage.googleapis.com/v1beta/models"
     private static let defaultDeepSeekBase = "https://api.deepseek.com/v1"
 
+    /// Thread-safe cache of working `thinkingModeAttempt` per (baseUrl, model) so HTTP 400 fallback
+    /// NEVER repeats on every live translation call (saves 300-600ms per utterance!).
+    private static let thinkingCacheLock = NSLock()
+    private static var thinkingAttemptCache: [String: Int] = [:]
+
+    private static func initialThinkingAttempt(baseUrl: String, model: String) -> Int {
+        let lowerModel = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lowerBase = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        // Official DeepSeek `deepseek-chat` is natively non-thinking: skip extra thinking params immediately!
+        if lowerModel == "deepseek-chat" && (lowerBase.isEmpty || lowerBase.contains("api.deepseek.com")) {
+            return 3
+        }
+        let cacheKey = "\(lowerBase)|\(lowerModel)"
+        thinkingCacheLock.lock()
+        let cached = thinkingAttemptCache[cacheKey]
+        thinkingCacheLock.unlock()
+        return cached ?? 0
+    }
+
+    private static func rememberThinkingAttempt(_ attempt: Int, baseUrl: String, model: String) {
+        let cacheKey = "\(baseUrl.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())|\(model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
+        thinkingCacheLock.lock()
+        thinkingAttemptCache[cacheKey] = attempt
+        thinkingCacheLock.unlock()
+    }
+
     /// Dedicated HTTP/2 keep-alive session for minimum Time-To-First-Token
     private static let fastAISession: URLSession = {
         let cfg = URLSessionConfiguration.default
@@ -276,13 +302,14 @@ enum GeminiService {
         userText: String,
         maxTokens: Int,
         temperature: Double = 0.1,
-        thinkingModeAttempt: Int = 0,
+        thinkingModeAttempt: Int? = nil,
         onToken: @escaping @MainActor (String) -> Void
     ) async throws -> String {
         guard let url = resolveChatCompletionsURL(baseUrl) else {
             throw NSError(domain: "DeepSeek", code: -1, userInfo: [NSLocalizedDescriptionKey: "无效接口地址"])
         }
 
+        let attempt = thinkingModeAttempt ?? initialThinkingAttempt(baseUrl: baseUrl, model: model)
         var body: [String: Any] = [
             "model": model,
             "stream": true,
@@ -295,12 +322,12 @@ enum GeminiService {
         ]
         // Send BOTH DeepSeek official `thinking` AND OpenAI-standard `reasoning_effort`
         // so gateways that silently drop non-OpenAI fields still disable thinking!
-        if thinkingModeAttempt == 0 {
+        if attempt == 0 {
             body["thinking"] = ["type": "disabled"]
             body["reasoning_effort"] = "none"
-        } else if thinkingModeAttempt == 1 {
+        } else if attempt == 1 {
             body["reasoning_effort"] = "none"
-        } else if thinkingModeAttempt == 2 {
+        } else if attempt == 2 {
             body["thinking"] = ["type": "disabled"]
         }
 
@@ -313,7 +340,7 @@ enum GeminiService {
 
         let (bytes, response) = try await fastAISession.bytes(for: req)
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if code == 400 && thinkingModeAttempt < 3 {
+        if code == 400 && attempt < 3 {
             return try await streamDeepSeek(
                 apiKey: apiKey,
                 model: model,
@@ -322,13 +349,14 @@ enum GeminiService {
                 userText: userText,
                 maxTokens: maxTokens,
                 temperature: temperature,
-                thinkingModeAttempt: thinkingModeAttempt + 1,
+                thinkingModeAttempt: attempt + 1,
                 onToken: onToken
             )
         }
         guard (200...299).contains(code) else {
             throw NSError(domain: "DeepSeek", code: code, userInfo: [NSLocalizedDescriptionKey: "DeepSeek 流式翻译错误 (\(code))"])
         }
+        rememberThinkingAttempt(attempt, baseUrl: baseUrl, model: model)
 
         var full = ""
         for try await line in bytes.lines {
@@ -374,9 +402,28 @@ enum GeminiService {
         provider: AIProvider = .gemini,
         baseUrl: String = "https://api.deepseek.com/v1"
     ) async throws -> LectureNotes {
-        let transcript = segments.enumerated().map { idx, s in
-            "\(idx + 1). [原文] \(s.original)\n   [译文] \(s.translation)"
-        }.joined(separator: "\n")
+        // Safely represent ultra-long 2-3 hour lectures (up to 1000+ segments) without context/JSON overflow:
+        // evenly sample up to 260 segments across the whole timeline and cap at ~24,000 chars.
+        let selected: [(Int, TranscriptSegment)]
+        if segments.count <= 260 {
+            selected = segments.enumerated().map { ($0.offset, $0.element) }
+        } else {
+            let maxCount = 260
+            let strideStep = Double(segments.count - 1) / Double(maxCount - 1)
+            selected = (0..<maxCount).map { k in
+                let i = min(segments.count - 1, Int(round(Double(k) * strideStep)))
+                return (i, segments[i])
+            }
+        }
+        var lines: [String] = []
+        var totalChars = 0
+        for (idx, s) in selected {
+            let line = "\(idx + 1). [原文] \(s.original)\n   [译文] \(s.translation)"
+            if totalChars + line.count > 24_000 { break }
+            lines.append(line)
+            totalChars += line.count + 1
+        }
+        let transcript = lines.joined(separator: "\n")
 
         let gloss = glossary.prefix(30).map { "\($0.italian)=\($0.chinese)" }.joined(separator: "; ")
         let prompt = """
@@ -405,7 +452,7 @@ enum GeminiService {
                     ["role": "user", "content": prompt]
                 ],
                 temperature: 0.3,
-                maxTokens: 2048,
+                maxTokens: 4096,
                 jsonMode: true
             )
         } else {
@@ -413,6 +460,7 @@ enum GeminiService {
                 "contents": [["role": "user", "parts": [["text": prompt]]]],
                 "generationConfig": [
                     "temperature": 0.3,
+                    "maxOutputTokens": 4096,
                     "responseMimeType": "application/json"
                 ]
             ]
@@ -507,55 +555,64 @@ enum GeminiService {
         baseUrl: String = "https://api.deepseek.com/v1"
     ) async throws -> [UUID: Int] {
         guard !segments.isEmpty else { return [:] }
-        let numbered = segments.enumerated().map { i, s in "[\(i)] \(s.original) (\(s.translation))" }.joined(separator: "\n")
-        let prompt = """
-        请根据以下意大利语与中文对照实录的对话语气和问答关系，判断每条发言分别属于哪位说话人（从 0 开始编号：0=发言人1，1=发言人2，2=发言人3）。
-        严格返回 JSON：{"assignments": [{"index": 0, "speaker": 0}]}
 
-        \(numbered)
-        """
+        // Batch into chunks of 80 segments so 2-3 hour lectures (600+ segments) never truncate JSON output!
+        let batchSize = 80
+        var allMap: [UUID: Int] = [:]
 
-        let raw: String
-        if provider == .deepseek {
-            raw = try await requestDeepSeekText(
-                apiKey: apiKey,
-                model: model,
-                baseUrl: baseUrl,
-                messages: [
-                    ["role": "system", "content": "你只输出合法的 JSON 对象。"],
-                    ["role": "user", "content": prompt]
-                ],
-                temperature: 0.1,
-                maxTokens: 1024,
-                jsonMode: true
-            )
-        } else {
-            let body: [String: Any] = [
-                "contents": [["role": "user", "parts": [["text": prompt]]]],
-                "generationConfig": [
-                    "temperature": 0.1,
-                    "responseMimeType": "application/json"
+        for start in stride(from: 0, to: segments.count, by: batchSize) {
+            let end = min(start + batchSize, segments.count)
+            let chunk = Array(segments[start..<end])
+            let numbered = chunk.enumerated().map { i, s in
+                "[\(i)] \(s.original) (\(s.translation))"
+            }.joined(separator: "\n")
+            let prompt = """
+            请根据以下意大利语与中文对照实录的对话语气和问答关系，判断每条发言分别属于哪位说话人（从 0 开始编号：0=发言人1，1=发言人2，2=发言人3）。
+            严格返回 JSON：{"assignments": [{"index": 0, "speaker": 0}]}
+
+            \(numbered)
+            """
+
+            let raw: String
+            if provider == .deepseek {
+                raw = try await requestDeepSeekText(
+                    apiKey: apiKey,
+                    model: model,
+                    baseUrl: baseUrl,
+                    messages: [
+                        ["role": "system", "content": "你只输出合法的 JSON 对象。"],
+                        ["role": "user", "content": prompt]
+                    ],
+                    temperature: 0.1,
+                    maxTokens: 2048,
+                    jsonMode: true
+                )
+            } else {
+                let body: [String: Any] = [
+                    "contents": [["role": "user", "parts": [["text": prompt]]]],
+                    "generationConfig": [
+                        "temperature": 0.1,
+                        "maxOutputTokens": 2048,
+                        "responseMimeType": "application/json"
+                    ]
                 ]
-            ]
-            raw = try await requestGeminiText(apiKey: apiKey, model: model, body: body)
-        }
+                raw = try await requestGeminiText(apiKey: apiKey, model: model, body: body)
+            }
 
-        let cleaned = stripMarkdownCodeFences(raw)
-        guard let data = cleaned.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let list = json["assignments"] as? [[String: Any]] else {
-            return [:]
-        }
-
-        var map: [UUID: Int] = [:]
-        for item in list {
-            if let idx = item["index"] as? Int,
-               let spk = item["speaker"] as? Int,
-               idx >= 0 && idx < segments.count && spk >= 0 {
-                map[segments[idx].id] = spk
+            let cleaned = stripMarkdownCodeFences(raw)
+            if let data = cleaned.data(using: .utf8),
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let list = json["assignments"] as? [[String: Any]] {
+                for item in list {
+                    if let idx = item["index"] as? Int,
+                       let spk = item["speaker"] as? Int,
+                       idx >= 0 && idx < chunk.count && spk >= 0 {
+                        allMap[chunk[idx].id] = spk
+                    }
+                }
             }
         }
-        return map
+        return allMap
     }
 
     /// Smart AI naming & folder auto-classification (runs live after a few sentences or on demand).
@@ -645,12 +702,13 @@ enum GeminiService {
         temperature: Double,
         maxTokens: Int,
         jsonMode: Bool,
-        thinkingModeAttempt: Int = 0
+        thinkingModeAttempt: Int? = nil
     ) async throws -> String {
         guard let url = resolveChatCompletionsURL(baseUrl) else {
             throw NSError(domain: "DeepSeek", code: -1, userInfo: [NSLocalizedDescriptionKey: "无效接口地址"])
         }
 
+        let attempt = thinkingModeAttempt ?? initialThinkingAttempt(baseUrl: baseUrl, model: model)
         var body: [String: Any] = [
             "model": model,
             "messages": messages,
@@ -658,12 +716,12 @@ enum GeminiService {
             "max_tokens": maxTokens,
             "stream": false
         ]
-        if thinkingModeAttempt == 0 {
+        if attempt == 0 {
             body["thinking"] = ["type": "disabled"]
             body["reasoning_effort"] = "none"
-        } else if thinkingModeAttempt == 1 {
+        } else if attempt == 1 {
             body["reasoning_effort"] = "none"
-        } else if thinkingModeAttempt == 2 {
+        } else if attempt == 2 {
             body["thinking"] = ["type": "disabled"]
         }
         if jsonMode {
@@ -675,12 +733,12 @@ enum GeminiService {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer \(apiKey.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
-        req.timeoutInterval = maxTokens > 500 ? 60 : 15
+        req.timeoutInterval = maxTokens >= 2000 ? 90 : (maxTokens > 500 ? 60 : 15)
 
         let sessionToUse = maxTokens > 500 ? URLSession.shared : fastAISession
         let (data, resp) = try await sessionToUse.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        if code == 400 && thinkingModeAttempt < 3 {
+        if code == 400 && attempt < 3 {
             return try await requestDeepSeekText(
                 apiKey: apiKey,
                 model: model,
@@ -689,7 +747,7 @@ enum GeminiService {
                 temperature: temperature,
                 maxTokens: maxTokens,
                 jsonMode: jsonMode,
-                thinkingModeAttempt: thinkingModeAttempt + 1
+                thinkingModeAttempt: attempt + 1
             )
         }
         if code == 400 && jsonMode {
@@ -701,13 +759,14 @@ enum GeminiService {
                 temperature: temperature,
                 maxTokens: maxTokens,
                 jsonMode: false,
-                thinkingModeAttempt: thinkingModeAttempt
+                thinkingModeAttempt: attempt
             )
         }
         guard (200...299).contains(code) else {
             let errBody = String(data: data, encoding: .utf8) ?? ""
             throw NSError(domain: "DeepSeek", code: code, userInfo: [NSLocalizedDescriptionKey: "DeepSeek 错误 (\(code)): \(String(errBody.prefix(160)))"])
         }
+        rememberThinkingAttempt(attempt, baseUrl: baseUrl, model: model)
 
         if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let choices = obj["choices"] as? [[String: Any]],

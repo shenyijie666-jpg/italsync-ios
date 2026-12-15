@@ -5,9 +5,13 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+concurrency:
+  group: build-italsync-ipa
+  cancel-in-progress: true
+
 jobs:
   build:
-    runs-on: macos-26-intel
+    runs-on: macos-15-intel
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
     steps:
